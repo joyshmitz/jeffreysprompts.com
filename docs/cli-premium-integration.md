@@ -45,12 +45,15 @@ For machines with a display/browser available:
 
 ```
 1. User runs `jfp login`
-2. CLI starts a local HTTP server on a random port
-3. CLI opens browser to https://pro.jeffreysprompts.com/cli/auth?port=<port>&redirect=local
-4. User authenticates with Google OAuth
-5. Premium backend redirects to http://localhost:<port>/callback?token=<jwt>&email=<email>&tier=<tier>
-6. CLI receives token and saves to credentials file
+2. CLI starts a local HTTP server on a random port and generates a 32-hex `state` nonce
+3. CLI opens browser to https://pro.jeffreysprompts.com/cli/auth?port=<port>&redirect=local&state=<32-hex>
+4. User authenticates with Google OAuth, then explicitly clicks Authorize
+5. Premium backend 303-redirects to http://127.0.0.1:<port>/callback?state=<32-hex>&token=<jwt>&email=<email>&tier=<tier>&...
+6. CLI verifies `state` matches the nonce it generated, then saves credentials
 ```
+
+Note: `state` is sent and verified since CLI 1.0.3. The backend treats it as
+optional so older installed CLIs (<= 1.0.2, which never send it) keep working.
 
 ### Device Code Flow (Headless/SSH)
 
@@ -103,7 +106,9 @@ All endpoints are prefixed with `/api/cli/` on the premium backend (`https://pro
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/sync` | GET | Sync user's saved prompts (supports incremental via `?since=`) |
+| `/prompts` | GET | List user prompts with pagination; `jfp sync` pulls this endpoint page by page |
+| `/sync` | GET | Legacy compatibility fallback for older installed CLIs |
+| `/sync` | POST | Reserved for future push sync |
 | `/saved-prompts` | GET | List user's saved prompts |
 | `/saved-prompts` | POST | Save a prompt to user's library |
 
@@ -299,14 +304,15 @@ Registry cache uses stale-while-revalidate strategy:
 4. ETag-based validation to minimize bandwidth
 5. Fall back to bundled registry if network fails
 
-### Sync Conflict Resolution
+### Sync Cache Refresh
 
-The sync command uses incremental updates:
+The sync command refreshes the offline cache from the canonical paginated prompt listing:
 
-1. Client sends `?since=<lastSync>` timestamp
-2. Server returns only prompts modified since that time
-3. Client merges: server versions overwrite local, new prompts added
-4. Force sync (`--force`) downloads everything fresh
+1. Client requests `/api/cli/prompts?page=1&limit=100`
+2. Client follows `pagination.hasMore` until all pages are fetched
+3. CLI maps server `updatedAt` timestamps to local cache `saved_at`
+4. The local cache is replaced with the current server snapshot
+5. Force sync (`--force`) still performs a full refresh and rewrites metadata
 
 ## Security
 

@@ -1,12 +1,21 @@
+import { roadmapRepository, RoadmapUnavailableError } from "@/lib/roadmap/roadmap-repository";
+import { withRoadmapStorage, getRoadmapVoteFingerprint } from "@/lib/roadmap/route-helpers";
 import { NextResponse, type NextRequest } from "next/server";
 import {
   getFeatures,
   getRoadmapByStatus,
   getRoadmapStats,
-  submitFeature,
   type FeatureStatus,
 } from "@/lib/roadmap/roadmap-store";
-import { getOrCreateUserId } from "@/lib/user-id";
+import { getOrCreateUserId, UserIdConfigurationError, withUserId } from "@/lib/user-id";
+import { checkCommunityWriteAccess } from "@/lib/moderation/moderation-http";
+import { createRateLimiter, getTrustedClientIp } from "@/lib/rate-limit";
+
+const roadmapRateLimiter = createRateLimiter({
+  name: "roadmap",
+  windowMs: 60 * 60 * 1000, // 1 hour
+  maxRequests: 5, // Limit feature requests to 5 per hour per IP
+});
 
 /**
  * GET /api/roadmap
@@ -20,7 +29,8 @@ import { getOrCreateUserId } from "@/lib/user-id";
  * - limit: max number of features
  * - stats: "true" to include statistics
  */
-export async function GET(request: NextRequest) {
+export const GET = withRoadmapStorage(async function GET(request: NextRequest) {
+  const all = await roadmapRepository.all();
   const searchParams = request.nextUrl.searchParams;
 
   // Check if grouped view is requested
@@ -28,11 +38,11 @@ export async function GET(request: NextRequest) {
   const includeStats = searchParams.get("stats") === "true";
 
   if (grouped) {
-    const roadmap = getRoadmapByStatus();
+    const roadmap = getRoadmapByStatus(all);
     const response: Record<string, unknown> = { roadmap };
 
     if (includeStats) {
-      response.stats = getRoadmapStats();
+      response.stats = getRoadmapStats(all);
     }
 
     return NextResponse.json(response, {
@@ -64,12 +74,12 @@ export async function GET(request: NextRequest) {
       ? parsedLimit
       : undefined;
 
-  const features = getFeatures({ status, sortBy, limit });
+  const features = getFeatures({ status, sortBy, limit }, all);
 
   const response: Record<string, unknown> = { features };
 
   if (includeStats) {
-    response.stats = getRoadmapStats();
+    response.stats = getRoadmapStats(all);
   }
 
   return NextResponse.json(response, {
@@ -77,7 +87,7 @@ export async function GET(request: NextRequest) {
       "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300",
     },
   });
-}
+});
 
 /**
  * POST /api/roadmap
@@ -92,11 +102,29 @@ export async function GET(request: NextRequest) {
  *
  * Uses the signed anonymous user cookie to track the submitter.
  */
-export async function POST(request: NextRequest) {
+export const POST = withRoadmapStorage(withUserId(async function POST(request: NextRequest) {
+  const clientIp = getTrustedClientIp(request);
+  const rateLimit = await roadmapRateLimiter.check(clientIp);
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      rateLimit.backendUnavailable
+        ? { error: "roadmap_unavailable", message: "Feature submissions are temporarily unavailable." }
+        : { error: "Too many requests", message: "You can only submit 5 feature requests per hour." },
+      {
+        status: rateLimit.backendUnavailable ? 503 : 429,
+        headers: { "Cache-Control": "no-store", "Retry-After": String(rateLimit.retryAfterSeconds) },
+      }
+    );
+  }
+
   try {
     const body = await request.json();
 
     const { title, description, useCase, userName } = body;
+    const normalizedUseCase =
+      typeof useCase === "string" ? useCase.trim() || undefined : undefined;
+    const normalizedUserName =
+      typeof userName === "string" ? userName.trim() || undefined : undefined;
 
     if (!title || typeof title !== "string" || title.trim().length < 5) {
       return NextResponse.json(
@@ -136,13 +164,49 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    if (useCase !== undefined && useCase !== null) {
+      if (typeof useCase !== "string") {
+        return NextResponse.json(
+          { error: "invalid_use_case", message: "Use case must be a string" },
+          { status: 400 }
+        );
+      }
+
+      if (normalizedUseCase && normalizedUseCase.length > 1000) {
+        return NextResponse.json(
+          { error: "use_case_too_long", message: "Use case must be 1000 characters or less" },
+          { status: 400 }
+        );
+      }
+    }
+
+    if (userName !== undefined && userName !== null) {
+      if (typeof userName !== "string") {
+        return NextResponse.json(
+          { error: "invalid_user_name", message: "User name must be a string" },
+          { status: 400 }
+        );
+      }
+
+      if (normalizedUserName && normalizedUserName.length > 80) {
+        return NextResponse.json(
+          { error: "user_name_too_long", message: "User name must be 80 characters or less" },
+          { status: 400 }
+        );
+      }
+    }
+
     const { userId, cookie } = getOrCreateUserId(request);
-    const feature = submitFeature({
+    const moderationResponse = await checkCommunityWriteAccess(userId);
+    if (moderationResponse) return moderationResponse;
+
+    const feature = await roadmapRepository.submit({
+      clientFingerprint: getRoadmapVoteFingerprint(request),
       title: title.trim(),
       description: description.trim(),
-      useCase: useCase?.trim(),
+      useCase: normalizedUseCase,
       submittedBy: userId,
-      submittedByName: userName,
+      submittedByName: normalizedUserName,
     });
 
     const response = NextResponse.json({ feature }, { status: 201 });
@@ -152,10 +216,11 @@ export async function POST(request: NextRequest) {
     }
 
     return response;
-  } catch {
+  } catch (error) {
+    if (error instanceof RoadmapUnavailableError || error instanceof UserIdConfigurationError) throw error;
     return NextResponse.json(
       { error: "invalid_json", message: "Invalid JSON body" },
       { status: 400 }
     );
   }
-}
+}));

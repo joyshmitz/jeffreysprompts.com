@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Offline prompt catalog · Jeffrey’s Prompts</title>
+  <style>
+    :root { color-scheme: light dark; font: 100%/1.55 system-ui, sans-serif; }
+    body { max-width: 48rem; margin: auto; padding: 1.5rem; }
+    h1 { line-height: 1.2; }
+    input, textarea, button { font: inherit; padding: .6rem .85rem; }
+    input, textarea:not([hidden]) { display: block; width: 100%; box-sizing: border-box; }
+    nav:not([hidden]) { display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: 1rem; }
+    #guidance { white-space: pre-wrap; }
+    #editor-fields label { display: block; margin-block: .75rem; }
+    #editor-fields select { display: block; font: inherit; padding: .4rem; }
+    li { margin: 1rem 0; }
+    li p { margin: .25rem 0; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1rem; border: 1px solid GrayText; border-radius: .4rem; }
+    :focus-visible { outline: 2px solid Highlight; outline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Offline prompt catalog</h1>
+    <p id="status" role="status">Loading saved prompts…</p>
+    <nav id="sections" hidden aria-label="Saved catalog">
+      <a href="#browse">Prompts</a>
+      <a href="#bundles">Bundles</a>
+      <a href="#workflows">Workflows</a>
+      <a href="#basket">My basket</a>
+    </nav>
+    <section id="browse" hidden aria-labelledby="search-label">
+      <label id="search-label" for="search">Search saved prompts</label>
+      <input id="search" type="search" autocomplete="off">
+      <ul id="results"></ul>
+    </section>
+    <section id="detail" hidden aria-labelledby="prompt-title">
+      <h2 id="prompt-title" tabindex="-1"></h2>
+      <p id="description"></p>
+      <button type="button" id="prepare" aria-expanded="false" aria-controls="editor" hidden>Prepare prompt</button>
+      <fieldset id="editor" hidden>
+        <legend>Prompt inputs</legend>
+        <div id="editor-fields"></div>
+        <p id="input-issue" role="status"></p>
+      </fieldset>
+      <div>
+        <pre id="prompt-body"><code id="content"></code></pre>
+        <p id="guidance" hidden></p>
+        <ol id="members" hidden></ol>
+      </div>
+      <button id="copy" type="button">Copy prompt</button>
+      <button id="basket-action" type="button" hidden>Add to basket</button>
+      <button id="download-basket" type="button" hidden>Download basket as text</button>
+      <textarea id="manual-copy" aria-label="Text to copy" readonly hidden></textarea>
+      <span id="copied" role="status"></span>
+    </section>
+    <noscript>Enable JavaScript to read the saved catalog.</noscript>
+  </main>
+  <script src="/offline-prompt-editor.js"></script>
+  <script>
+    (() => {
+      const get = (id) => document.getElementById(id);
+      const catalog = { prompt: [], bundle: [], workflow: [] };
+      const promptsById = new Map();
+      const basketKey = "jfp-basket"; // Shared with BasketProvider in the web app.
+      let kind;
+      let copyText = null;
+      let activeRecord;
+      let preparing = false;
+      let refreshEditor;
+
+      function updatePreview(content, issue) {
+        get("content").textContent = content;
+        get("input-issue").textContent = issue;
+        copyText = issue ? null : content;
+        get("copy").disabled = copyText === null;
+        get("copied").textContent = "";
+        get("manual-copy").hidden = true;
+        get("manual-copy").value = "";
+      }
+
+      function readBasket() {
+        try {
+          const raw = window.localStorage.getItem(basketKey);
+          if (raw === null) return [];
+          const ids = JSON.parse(raw);
+          if (Array.isArray(ids) && ids.every((id) => typeof id === "string" && id.length)) return ids;
+        } catch { /* Preserve unreadable storage and continue browsing the catalog. */ }
+        return null;
+      }
+
+      function setInBasket(id, add) {
+        // Read again for each edit in case another tab has changed the selection.
+        const ids = readBasket();
+        if (!ids) {
+          get("status").textContent = "Your basket could not be read on this device.";
+          return;
+        }
+        try {
+          if (add !== ids.includes(id)) {
+            window.localStorage.setItem(basketKey, JSON.stringify(add ? [...ids, id] : ids.filter((item) => item !== id)));
+          }
+        } catch {
+          get("status").textContent = "The basket change could not be saved on this device.";
+          return;
+        }
+        render();
+        get("copied").textContent = add ? "Added to basket." : "Removed from basket.";
+      }
+
+      function renderList() {
+        const terms = get("search").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        const results = document.createDocumentFragment();
+        let count = 0;
+        for (const record of catalog[kind]) {
+          const text = [record.id, record.title, record.description, record.category, ...(Array.isArray(record.tags) ? record.tags : []), record.content].join(" ").toLowerCase();
+          if (!terms.every((term) => text.includes(term))) continue;
+          count++;
+          const item = document.createElement("li");
+          const link = document.createElement("a");
+          link.href = "#" + kind + "=" + encodeURIComponent(record.id);
+          link.textContent = record.title || record.id;
+          item.append(link);
+          if (record.description) {
+            const description = document.createElement("p");
+            description.textContent = record.description;
+            item.append(description);
+          }
+          results.append(item);
+        }
+        get("results").replaceChildren(results);
+        get("search-label").textContent = "Search saved " + kind + "s";
+        get("status").textContent = count + " saved " + kind + (count === 1 ? "" : "s");
+      }
+
+      function readRoute() {
+        const sections = { "#browse": "prompt", "#bundles": "bundle", "#workflows": "workflow", "#basket": "basket" };
+        if (Object.hasOwn(sections, location.hash)) return { kind: sections[location.hash], id: null };
+        const selected = location.hash.match(/^#(prompt|bundle|workflow)=(.*)$/);
+        if (selected) return { kind: selected[1], id: decodeURIComponent(selected[2]) };
+        const path = location.pathname.match(/\/(prompt|bundle|workflow)s(?:\/([^/]+))?\/?$/);
+        return { kind: path?.[1] || "prompt", id: path?.[2] ? decodeURIComponent(path[2]) : null };
+      }
+
+      function renderCollection(record) {
+        const steps = kind === "workflow"
+          ? (Array.isArray(record.steps) ? record.steps : [])
+          : (Array.isArray(record.promptIds) ? record.promptIds.map((promptId) => ({ promptId })) : []);
+        const guidance = [record.workflow, ...(Array.isArray(record.whenToUse) ? record.whenToUse : [])]
+          .filter((line) => typeof line === "string" && line.trim()).join("\n");
+        get("guidance").textContent = guidance;
+        get("guidance").hidden = !guidance;
+        const parts = [record.title || record.id, record.description, guidance].filter(Boolean);
+        const members = document.createDocumentFragment();
+        let complete = steps.length > 0;
+        steps.forEach((step, index) => {
+          const prompt = promptsById.get(step?.promptId);
+          const item = document.createElement("li");
+          if (prompt) {
+            const title = prompt.title || prompt.id;
+            const link = document.createElement("a");
+            link.href = "#prompt=" + encodeURIComponent(prompt.id);
+            link.textContent = title;
+            item.append(link);
+            if (step.note) {
+              const note = document.createElement("p");
+              note.textContent = step.note;
+              item.append(note);
+            }
+            const body = document.createElement("pre");
+            body.textContent = prompt.content;
+            item.append(body);
+            parts.push([(index + 1) + ". " + title, step.note, prompt.content].filter(Boolean).join("\n\n"));
+          } else {
+            complete = false;
+            item.textContent = "Unavailable saved prompt: " + (step?.promptId || "unknown");
+          }
+          if (kind === "basket") {
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.textContent = "Remove";
+            remove.setAttribute("aria-label", "Remove " + (prompt?.title || step.promptId) + " from basket");
+            remove.addEventListener("click", () => setInBasket(step.promptId, false));
+            item.append(" ", remove);
+          }
+          members.append(item);
+        });
+        get("members").replaceChildren(members);
+        if (kind === "basket" && !steps.length) {
+          get("status").textContent = record.promptIds === null
+            ? "Your basket could not be read on this device."
+            : "Your basket is empty. Open a prompt to add it.";
+        } else if (!complete) {
+          get("status").textContent = "The saved " + kind + " is incomplete. Reconnect to refresh the catalog.";
+        }
+        return complete ? parts.join("\n\n") : null;
+      }
+
+      function render(focusTitle = true) {
+        let route;
+        try { route = readRoute(); } catch { route = { kind: "prompt", id: "" }; }
+        if (kind && kind !== route.kind) get("search").value = "";
+        kind = route.kind;
+        const basket = kind === "basket" || kind === "prompt" ? readBasket() : null;
+        const record = kind === "basket"
+          ? { title: "My basket", promptIds: basket }
+          : catalog[kind].find((entry) => entry.id === route.id);
+        if (record !== activeRecord) {
+          preparing = false;
+          refreshEditor = undefined;
+          get("editor-fields").replaceChildren();
+          get("input-issue").textContent = "";
+        }
+        activeRecord = record;
+        copyText = null;
+        get("copied").textContent = "";
+        get("manual-copy").hidden = true;
+        get("manual-copy").value = "";
+        get("browse").hidden = Boolean(record);
+        get("detail").hidden = !record;
+        if (!record) {
+          renderList();
+          if (route.id !== null) get("status").textContent = "This " + kind + " is unavailable in the saved catalog.";
+          return;
+        }
+        get("status").textContent = "Saved " + kind;
+        get("prompt-title").textContent = record.title || record.id;
+        get("description").textContent = record.description || "";
+        if (kind === "basket" && basket?.some((id) => promptsById.get(id)?.variables?.length)) {
+          get("description").textContent = "Copy and download include the original templates with their placeholders.";
+        }
+        get("prompt-body").hidden = kind !== "prompt";
+        get("members").hidden = kind === "prompt";
+        get("guidance").hidden = true;
+        get("basket-action").hidden = kind !== "prompt";
+        get("download-basket").hidden = kind !== "basket";
+        get("prepare").hidden = kind !== "prompt" || !window.mountOfflinePromptEditor;
+        get("prepare").textContent = preparing ? "Show original" : "Prepare prompt";
+        get("prepare").setAttribute("aria-expanded", String(preparing));
+        get("editor").hidden = !preparing;
+        if (kind === "prompt") {
+          if (preparing) {
+            refreshEditor ??= window.mountOfflinePromptEditor(get("editor-fields"), record, updatePreview);
+            refreshEditor();
+          } else {
+            copyText = record.content;
+            get("content").textContent = copyText;
+          }
+          const action = get("basket-action");
+          action.disabled = basket === null;
+          const saved = basket?.includes(record.id);
+          action.textContent = basket === null ? "Basket unavailable" : saved ? "Remove from basket" : "Add to basket";
+          action.onclick = () => setInBasket(record.id, !saved);
+        } else {
+          copyText = renderCollection(record);
+        }
+        get("download-basket").disabled = copyText === null;
+        get("copy").disabled = copyText === null;
+        get("copy").textContent = preparing ? "Copy prepared prompt"
+          : kind === "prompt" && (record.variables?.length || record.content.includes("{{"))
+            ? "Copy original template" : "Copy " + kind;
+        if (focusTitle) get("prompt-title").focus();
+      }
+
+      get("prepare").addEventListener("click", () => {
+        if (!activeRecord || kind !== "prompt" || !window.mountOfflinePromptEditor) return;
+        preparing = !preparing;
+        render(false);
+        if (preparing) get("editor-fields").querySelector("input, select, textarea")?.focus();
+      });
+
+      get("download-basket").addEventListener("click", () => {
+        if (kind !== "basket" || copyText === null) return;
+        const link = document.createElement("a");
+        const url = URL.createObjectURL(new Blob([copyText], { type: "text/plain;charset=utf-8" }));
+        link.href = url;
+        link.download = "prompt-basket.txt";
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+
+      get("copy").addEventListener("click", async () => {
+        const record = activeRecord;
+        const text = copyText;
+        if (!record || text === null) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          if (activeRecord === record && copyText === text) get("copied").textContent = "Copied";
+        } catch {
+          if (activeRecord !== record || copyText !== text) return;
+          const manual = get("manual-copy");
+          manual.value = text;
+          manual.hidden = false;
+          manual.focus();
+          manual.select();
+          get("copied").textContent = "Use your device’s Copy action to copy the selected text.";
+        }
+      });
+
+      get("search").value = new URLSearchParams(location.search).get("q") || "";
+      get("search").addEventListener("input", renderList);
+      fetch("/registry.json")
+        .then((response) => {
+          if (!response.ok) throw new Error("registry unavailable");
+          return response.json();
+        })
+        .then((registry) => {
+          if (!Array.isArray(registry.prompts)) throw new Error("invalid registry");
+          catalog.prompt = registry.prompts;
+          for (const prompt of catalog.prompt) promptsById.set(prompt.id, prompt);
+          catalog.bundle = Array.isArray(registry.bundles) ? registry.bundles : [];
+          catalog.workflow = Array.isArray(registry.workflows) ? registry.workflows : [];
+          get("sections").hidden = false;
+          window.addEventListener("hashchange", render);
+          window.addEventListener("storage", (event) => {
+            if ((kind === "basket" || kind === "prompt") && (event.key === null || event.key === basketKey)) render(false);
+          });
+          render();
+        })
+        .catch(() => {
+          get("status").textContent = "No saved catalog is available. Reconnect and open Jeffrey’s Prompts to save it on this device.";
+        });
+    })();
+  </script>
+</body>
+</html>

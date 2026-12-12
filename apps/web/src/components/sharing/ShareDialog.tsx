@@ -4,14 +4,14 @@
  * ShareDialog - Modal for creating and managing share links
  *
  * Features:
- * - Generate shareable links for prompts, packs, and skills
+ * - Generate shareable links for prompts, bundles, and workflows
  * - Optional password protection
  * - Configurable expiration
  * - Social sharing options (Twitter, LinkedIn)
  * - Copy to clipboard functionality
  */
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import {
   Copy,
   Check,
@@ -47,28 +47,53 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useToast } from "@/components/ui/toast";
+import { ClientDate } from "@/components/ClientDate";
 import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
 import { trackEvent } from "@/lib/analytics";
+import { communityMutationError, ModerationRestrictionError } from "@/lib/moderation/moderation-client";
+import { RestrictionDetailsLink } from "@/components/moderation/RestrictionDetailsLink";
+import type { Workflow } from "@jeffreysprompts/core/prompts/workflows";
+import {
+  MAX_COLLECTION_TITLE_LENGTH,
+  shareCollectionSchema,
+  shareWorkflowSchema,
+  type ShareCollection,
+} from "@/lib/share-links/share-content";
 
 // Types
-export type ShareableContentType = "prompt" | "pack" | "skill" | "collection";
+export type ShareableContentType =
+  | "prompt"
+  | "bundle"
+  | "workflow"
+  | "collection"
+  | "pack"
+  | "skill";
 
 export interface ShareLink {
   linkCode: string;
   url: string;
+  contentId?: string;
+  contentTitle?: string;
   password: string | null;
+  isPasswordProtected?: boolean;
+  isActive?: boolean;
   expiresAt: string | null;
   viewCount: number;
   createdAt: string;
 }
 
 export interface ShareDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  isOpen?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   contentType: ShareableContentType;
   contentId: string;
   contentTitle: string;
+  /** Ordered basket selection. The server assigns its collection ID. */
+  collection?: ShareCollection;
+  /** Reusable steps and notes, without session-filled variables or context. */
+  workflow?: Workflow;
   /** Existing share link if one already exists */
   existingShare?: ShareLink | null;
   /** Whether the content is currently public (in Swap Meet) */
@@ -88,12 +113,59 @@ const EXPIRATION_OPTIONS = [
   { value: "90", label: "90 days" },
 ];
 
+const SHARE_REQUEST_TIMEOUT_MS = 30_000;
+
+function createShareRequestSignal(): AbortSignal | undefined {
+  if (typeof AbortSignal === "undefined") return undefined;
+  const AbortSignalWithTimeout = AbortSignal as typeof AbortSignal & {
+    timeout?: (milliseconds: number) => AbortSignal;
+  };
+  return typeof AbortSignalWithTimeout.timeout === "function"
+    ? AbortSignalWithTimeout.timeout(SHARE_REQUEST_TIMEOUT_MS)
+    : undefined;
+}
+
+function getShareRequestErrorMessage(err: unknown): string {
+  if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) {
+    return "Request timed out. Please try again.";
+  }
+  return err instanceof Error ? err.message : "Please try again";
+}
+
+function hasPassword(existingShare?: ShareLink | null): boolean {
+  return Boolean(existingShare?.isPasswordProtected || existingShare?.password);
+}
+
+function getExpirationValue(existingShare?: ShareLink | null): string {
+  return existingShare?.expiresAt ? "custom" : "never";
+}
+
+function getContentTypeLabel(contentType: ShareableContentType): string {
+  switch (contentType) {
+    case "prompt":
+      return "Prompt";
+    case "bundle":
+      return "Bundle";
+    case "workflow":
+      return "Workflow";
+    case "collection":
+      return "Collection";
+    case "pack":
+      return "Pack";
+    case "skill":
+      return "Skill";
+  }
+}
+
 export function ShareDialog({
+  isOpen,
   open,
   onOpenChange,
   contentType,
   contentId,
   contentTitle,
+  collection,
+  workflow,
   existingShare,
   isPublic = false,
   onShareCreated,
@@ -104,19 +176,39 @@ export function ShareDialog({
   const [copied, setCopied] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [isRevoking, setIsRevoking] = useState(false);
+  const [restrictionMessage, setRestrictionMessage] = useState<string | null>(null);
+  const isDialogOpen = isOpen ?? open ?? false;
 
   // Form state
-  const [passwordEnabled, setPasswordEnabled] = useState(
-    !!existingShare?.password
-  );
+  const [passwordEnabled, setPasswordEnabled] = useState(hasPassword(existingShare));
   const [password, setPassword] = useState("");
-  const [expiration, setExpiration] = useState<string>(
-    existingShare?.expiresAt ? "custom" : "never"
-  );
+  const [expiration, setExpiration] = useState<string>(getExpirationValue(existingShare));
+  const [collectionTitle, setCollectionTitle] = useState(collection?.title ?? contentTitle);
 
   // Derived state
   const shareUrl = existingShare?.url || null;
   const hasExistingShare = !!existingShare;
+  const hasPasswordProtection = Boolean(
+    existingShare?.isPasswordProtected || existingShare?.password
+  );
+  const contentTypeLabel = getContentTypeLabel(contentType);
+  const displayTitle = existingShare?.contentTitle ??
+    (contentType === "collection" ? collectionTitle.trim() || contentTitle : contentTitle);
+  const validCollection = contentType !== "collection" || shareCollectionSchema.safeParse({
+    title: collectionTitle.trim(), promptIds: collection?.promptIds,
+  }).success;
+  const validWorkflow = workflow === undefined ||
+    (contentType === "workflow" && shareWorkflowSchema.safeParse(workflow).success);
+
+  useEffect(() => {
+    if (!isDialogOpen) return;
+
+    setPasswordEnabled(hasPassword(existingShare));
+    setRestrictionMessage(null);
+    setPassword("");
+    setExpiration(getExpirationValue(existingShare));
+    setCollectionTitle(existingShare?.contentTitle ?? collection?.title ?? contentTitle);
+  }, [isDialogOpen, existingShare, collection?.title, contentTitle]);
 
   const handleCopyLink = useCallback(async () => {
     if (!shareUrl) return;
@@ -134,14 +226,21 @@ export function ShareDialog({
   }, [shareUrl, contentType, contentId, success, toastError]);
 
   const handleCreateShare = useCallback(async () => {
+    if (isCreating || !validCollection || !validWorkflow) return;
     setIsCreating(true);
+    setRestrictionMessage(null);
     try {
       const response = await fetch("/api/share", {
         method: "POST",
+        signal: createShareRequestSignal(),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           contentType,
           contentId,
+          ...(contentType === "collection" && collection ? {
+            collection: { title: collectionTitle.trim(), promptIds: collection.promptIds },
+          } : {}),
+          ...(contentType === "workflow" && workflow ? { workflow } : {}),
           password: passwordEnabled ? password : null,
           expiresIn: expiration !== "never" ? parseInt(expiration, 10) : null,
         }),
@@ -149,14 +248,17 @@ export function ShareDialog({
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.error || "Failed to create share link");
+        throw communityMutationError(response.status, errorData, "Failed to create share link");
       }
 
       const data = await response.json();
       const newShare: ShareLink = {
         linkCode: data.linkCode,
         url: data.url,
+        contentId: data.contentId ?? contentId,
+        contentTitle: displayTitle,
         password: passwordEnabled ? password : null,
+        isPasswordProtected: passwordEnabled,
         expiresAt: data.expiresAt,
         viewCount: 0,
         createdAt: new Date().toISOString(),
@@ -166,14 +268,21 @@ export function ShareDialog({
       success("Share link created", "Your content is now shareable", { duration: 3000 });
       trackEvent("share_link_create", { contentType, contentId });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Please try again";
-      toastError("Failed to create share link", message);
+      toastError("Failed to create share link", getShareRequestErrorMessage(err));
+      if (err instanceof ModerationRestrictionError) setRestrictionMessage(err.message);
     } finally {
       setIsCreating(false);
     }
   }, [
     contentType,
     contentId,
+    collection,
+    workflow,
+    collectionTitle,
+    displayTitle,
+    isCreating,
+    validCollection,
+    validWorkflow,
     passwordEnabled,
     password,
     expiration,
@@ -189,6 +298,7 @@ export function ShareDialog({
     try {
       const response = await fetch(`/api/share/${existingShare.linkCode}`, {
         method: "DELETE",
+        signal: createShareRequestSignal(),
       });
 
       if (!response.ok) {
@@ -200,8 +310,7 @@ export function ShareDialog({
       success("Share link revoked", "The link is no longer accessible", { duration: 3000 });
       trackEvent("share_link_revoke", { contentType, contentId });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Please try again";
-      toastError("Failed to revoke link", message);
+      toastError("Failed to revoke link", getShareRequestErrorMessage(err));
     } finally {
       setIsRevoking(false);
     }
@@ -211,7 +320,7 @@ export function ShareDialog({
     (platform: "twitter" | "linkedin") => {
       if (!shareUrl) return;
 
-      const text = `Check out "${contentTitle}" on JeffreysPrompts`;
+      const text = `Check out "${displayTitle}" on JeffreysPrompts`;
       let url: string;
 
       if (platform === "twitter") {
@@ -223,7 +332,7 @@ export function ShareDialog({
       window.open(url, "_blank", "noopener,noreferrer,width=600,height=400");
       trackEvent("share_social", { platform, contentType, contentId });
     },
-    [shareUrl, contentTitle, contentType, contentId]
+    [shareUrl, displayTitle, contentType, contentId]
   );
 
   const handleVisibilityToggle = useCallback(
@@ -249,19 +358,48 @@ export function ShareDialog({
   );
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={isDialogOpen} onOpenChange={onOpenChange}>
       <DialogContent size="default">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Share2 className="h-5 w-5 text-primary" />
-            Share {contentType === "prompt" ? "Prompt" : contentType}
+            Share {contentTypeLabel}
           </DialogTitle>
           <DialogDescription>
-            Create a shareable link for &quot;{contentTitle}&quot;
+            Create a shareable link for &quot;{displayTitle}&quot;
           </DialogDescription>
         </DialogHeader>
 
         <DialogBody className="space-y-6">
+          {restrictionMessage && (
+            <div role="alert" className="space-y-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
+              <p>{restrictionMessage}</p>
+              <RestrictionDetailsLink />
+            </div>
+          )}
+          {contentType === "workflow" && workflow && !hasExistingShare && (
+            <p className="text-sm text-neutral-500">
+              Share all {workflow.steps.length} steps in order, including handoff notes.
+              Filled inputs and additional context stay in this browser. Later edits
+              to your workflow will not change this link&apos;s saved definition.
+            </p>
+          )}
+          {contentType === "collection" && !hasExistingShare && (
+            <div className="space-y-2">
+              <Label htmlFor="share-collection-title">Collection name</Label>
+              <Input
+                id="share-collection-title"
+                value={collectionTitle}
+                onChange={(event) => setCollectionTitle(event.target.value)}
+                maxLength={MAX_COLLECTION_TITLE_LENGTH}
+                disabled={isCreating}
+              />
+              <p className="text-sm text-neutral-500">
+                Share these {collection?.promptIds.length ?? 0} prompts in their current order.
+                Changing your basket later will not change this selection.
+              </p>
+            </div>
+          )}
           {/* Make Public Section (for prompts only) */}
           {contentType === "prompt" && (
             <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-4 dark:border-neutral-800 dark:bg-neutral-900/50">
@@ -341,7 +479,7 @@ export function ShareDialog({
                     <Eye className="h-4 w-4" />
                     <span>{existingShare.viewCount} views</span>
                   </div>
-                  {existingShare.password && (
+                  {hasPasswordProtection && (
                     <div className="flex items-center gap-1.5">
                       <Lock className="h-4 w-4" />
                       <span>Password protected</span>
@@ -352,7 +490,7 @@ export function ShareDialog({
                       <Clock className="h-4 w-4" />
                       <span>
                         Expires{" "}
-                        {new Date(existingShare.expiresAt).toLocaleDateString()}
+                        <ClientDate date={existingShare.expiresAt} format="date" />
                       </span>
                     </div>
                   )}
@@ -423,7 +561,7 @@ export function ShareDialog({
                 {/* Create button */}
                 <Button
                   onClick={handleCreateShare}
-                  disabled={isCreating || (passwordEnabled && !password)}
+                  disabled={isCreating || !validCollection || !validWorkflow || (passwordEnabled && !password.trim())}
                   className="w-full"
                 >
                   <Link2 className="mr-2 h-4 w-4" />
@@ -462,7 +600,7 @@ export function ShareDialog({
         </DialogBody>
 
         <DialogFooter separated>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="outline" onClick={() => onOpenChange?.(false)}>
             Close
           </Button>
         </DialogFooter>

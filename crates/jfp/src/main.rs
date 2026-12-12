@@ -6,7 +6,10 @@
 
 use clap::{CommandFactory, Parser, Subcommand};
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::process::ExitCode;
+
+use commands::prompt_detail::PromptSource;
 
 mod commands;
 mod config;
@@ -51,12 +54,32 @@ enum Commands {
         /// Show only featured prompts
         #[arg(long)]
         featured: bool,
+
+        /// Read prompts you own from your online account library
+        #[arg(long)]
+        mine: bool,
+
+        /// Read bookmarks from your online account library (combine with --mine for both)
+        #[arg(long)]
+        saved: bool,
+
+        /// Maximum results after filtering
+        #[arg(long, short, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: Option<u32>,
     },
 
     /// Search prompts by keyword
     Search {
         /// Search query
         query: String,
+
+        /// Filter by category
+        #[arg(long, short)]
+        category: Option<String>,
+
+        /// Match any tag (repeatable or comma-separated)
+        #[arg(long, short, value_delimiter = ',')]
+        tag: Vec<String>,
 
         /// Maximum number of results
         #[arg(long, short, default_value = "10")]
@@ -68,6 +91,10 @@ enum Commands {
         /// Prompt ID
         id: String,
 
+        /// Select local, user, or premium prompts. By default, try local first, then user for UUIDs.
+        #[arg(long, value_enum)]
+        prompt_source: Option<PromptSource>,
+
         /// Show raw content only
         #[arg(long)]
         raw: bool,
@@ -78,9 +105,17 @@ enum Commands {
         /// Prompt ID
         id: String,
 
+        /// Select local, user, or premium prompts. By default, try local first, then user for UUIDs.
+        #[arg(long, value_enum)]
+        prompt_source: Option<PromptSource>,
+
         /// Fill template variables interactively
         #[arg(long)]
         fill: bool,
+
+        /// Set a template variable (repeatable; --NAME=value also works)
+        #[arg(long = "var", value_name = "NAME=value", allow_hyphen_values = true)]
+        variables: Vec<String>,
     },
 
     /// Render prompt with variable substitution
@@ -88,13 +123,29 @@ enum Commands {
         /// Prompt ID
         id: String,
 
+        /// Select local, user, or premium prompts. By default, try local first, then user for UUIDs.
+        #[arg(long, value_enum)]
+        prompt_source: Option<PromptSource>,
+
         /// Fill variables interactively
         #[arg(long)]
         fill: bool,
 
-        /// Context file path for variable substitution
+        /// Append the contents of a context file
         #[arg(long)]
         context: Option<String>,
+
+        /// Append context read from standard input
+        #[arg(long)]
+        stdin: bool,
+
+        /// Maximum context size in bytes (0 to 10000000)
+        #[arg(long, default_value_t = commands::render::DEFAULT_MAX_CONTEXT)]
+        max_context: usize,
+
+        /// Set a template variable (repeatable; --NAME=value also works)
+        #[arg(long = "var", value_name = "NAME=value", allow_hyphen_values = true)]
+        variables: Vec<String>,
     },
 
     /// Interactive prompt picker (fzf-style)
@@ -102,11 +153,32 @@ enum Commands {
     Interactive,
 
     /// Export prompts to files
+    #[command(after_help = "Prepared export example:\n  jfp export idea-wizard --inputs inputs.json --stdout\n\ninputs.json:\n  {\"variables\":{\"TARGET\":\"my-app\"},\"steps\":{\"idea-wizard\":{\"context\":\"Earlier findings.\"}}}\n\nFor prompt selections and bundles, steps are keyed by prompt ID. With\n--workflow, use authored step IDs instead. Per-step values override shared\nvalues; file variables are paths relative to the current directory.\nWithout --inputs or --fill, exports preserve the original templates.")]
     Export {
         /// Prompt IDs to export (or 'all')
         ids: Vec<String>,
 
-        /// Output format (md, skill)
+        /// Export every prompt
+        #[arg(long, conflicts_with = "ids")]
+        all: bool,
+
+        /// Export a curated bundle, or combine selected prompts into one named Markdown file
+        #[arg(long, value_name = "NAME")]
+        bundle: Option<String>,
+
+        /// Export an ordered workflow as Markdown or a browser workflow JSON file
+        #[arg(long, conflicts_with_all = ["ids", "all", "bundle"])]
+        workflow: Option<String>,
+
+        /// Compile using shared values and prompt-ID (or workflow step-ID) overrides from JSON
+        #[arg(long, value_name = "PATH")]
+        inputs: Option<PathBuf>,
+
+        /// Prompt for missing inputs in a terminal
+        #[arg(long)]
+        fill: bool,
+
+        /// Output format (md, skill, or json with --workflow)
         #[arg(long, short, default_value = "md")]
         format: String,
 
@@ -119,10 +191,38 @@ enum Commands {
         stdout: bool,
     },
 
+    /// Export the prompt database to a JSONL backup
+    ExportJsonl {
+        /// Backup file (default: the JFP config directory's library/library.jsonl)
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+    },
+
+    /// Restore the prompt database from a validated JSONL backup
+    ImportJsonl {
+        /// Backup file; replaces the current prompt snapshot, including local prompts
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+    },
+
+    /// Inspect the local prompt database
+    Db {
+        #[command(subcommand)]
+        command: DatabaseCommand,
+    },
+
     /// Suggest prompts for a task
     Suggest {
         /// Task description
         task: String,
+
+        /// Filter by category before ranking suggestions
+        #[arg(long, short)]
+        category: Option<String>,
+
+        /// Match any tag (repeatable or comma-separated)
+        #[arg(long, short, value_delimiter = ',')]
+        tag: Vec<String>,
 
         /// Maximum suggestions
         #[arg(long, short, default_value = "5")]
@@ -138,6 +238,39 @@ enum Commands {
 
     /// List available tags
     Tags,
+
+    /// List published prompt workflows
+    Workflows,
+
+    /// Read an ordered workflow with its handoff notes and complete prompts
+    #[command(after_help = "Inputs example:\n  {\"variables\":{\"TARGET\":\"my-app\"},\"steps\":{\"review\":{\"variables\":{\"FILE\":\"./context.txt\"},\"context\":\"Earlier findings.\"}}}\n\nUse step IDs from jfp workflow <id> --json. Per-step values override shared\nvalues; CLI file variables are paths relative to the current directory.\nMCP render_workflow accepts literal file contents instead.")]
+    Workflow {
+        id: String,
+
+        /// Compile using shared and per-step values from a JSON file
+        #[arg(long, value_name = "PATH")]
+        inputs: Option<PathBuf>,
+
+        /// Prompt for missing inputs in a terminal
+        #[arg(long)]
+        fill: bool,
+    },
+
+    /// Export prompt dependencies from the installed catalog
+    Graph {
+        /// Graph action
+        #[arg(default_value = "export")]
+        action: String,
+        /// Output format: json, dot, or mermaid
+        #[arg(long, default_value = "json")]
+        format: String,
+        /// Include category and tag relationships
+        #[arg(long)]
+        include_meta: bool,
+    },
+
+    /// Show bundles and workflows that depend on a prompt
+    Impact { id: String },
 
     /// List available bundles
     Bundles,
@@ -179,8 +312,33 @@ enum Commands {
     /// Show registry cache status
     Status,
 
+    /// Sign in to JeffreysPrompts using a browser verification code
+    Login {
+        /// Use device-code login (also the native default)
+        #[arg(long)]
+        remote: bool,
+
+        /// Maximum time for the entire device login, in milliseconds
+        #[arg(long, default_value_t = 120_000, value_parser = clap::value_parser!(u64).range(1..=2_147_483_647))]
+        timeout: u64,
+    },
+
+    /// Show the identity of the current local session
+    Whoami,
+
+    /// Sign out locally and remove the stored session for both CLIs
+    Logout,
+
     /// Refresh local registry cache
     Refresh,
+
+    /// Expose the installed prompt catalog as an MCP server over stdio
+    #[command(long_about = "Expose prompts, resources and tools over MCP stdio.\n\nUses the same SQLite catalog as list/search/render, including local prompts.\nRun jfp refresh to install registry updates. Tool arguments are plain text;\nfile variables never read files on the server.\n\nClaude Desktop configuration:\n{\"mcpServers\":{\"jeffreysprompts\":{\"command\":\"jfp\",\"args\":[\"serve\"]}}}")]
+    Serve {
+        /// Print the MCP client configuration and exit
+        #[arg(long = "config")]
+        show_config: bool,
+    },
 
     /// Check for CLI updates
     #[command(name = "update-cli")]
@@ -212,6 +370,12 @@ enum Commands {
 
     /// About JeffreysPrompts
     About,
+}
+
+#[derive(Subcommand, Debug)]
+enum DatabaseCommand {
+    /// Verify SQLite integrity without changing prompt contents
+    Check,
 }
 
 fn stylize(text: &str, ansi: &str, no_color: bool) -> String {
@@ -263,14 +427,68 @@ fn render_quick_start_help(no_color: bool) -> String {
     )
 }
 
+/// Clap handles the fixed command options; normalize the documented dynamic
+/// --NAME=value syntax only inside commands which compile prompt templates.
+fn normalize_template_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut result = Vec::new();
+    let mut command = None;
+    let mut option_value = false;
+    let mut literal = false;
+    for (index, argument) in args.into_iter().enumerate() {
+        let text = argument.to_str().unwrap_or("");
+        if index == 0 || literal || option_value {
+            option_value = false;
+            result.push(argument);
+            continue;
+        }
+        if text == "--" {
+            literal = true;
+        } else if command.is_none() && !text.starts_with('-') {
+            command = Some(text == "render" || text == "copy");
+        } else if command == Some(true) {
+            if matches!(text, "--context" | "--max-context" | "--var" | "--prompt-source") {
+                option_value = true;
+            } else if let Some((name, _)) = text.strip_prefix("--").and_then(|value| value.split_once('=')) {
+                if commands::render::valid_variable_name(name)
+                    && !matches!(name, "context" | "stdin" | "fill" | "json" | "help" | "version" | "var")
+                {
+                    result.push("--var".into());
+                    result.push(std::ffi::OsString::from(&text[2..]));
+                    continue;
+                }
+            }
+        }
+        result.push(argument);
+    }
+    result
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_template_args(std::env::args_os()));
 
-    // Handle no-color globally (treat NO_COLOR/JFP_NO_COLOR as presence-based toggles).
-    let no_color = resolve_no_color(cli.no_color);
-
-    // Determine if JSON output should be used
-    let use_json = cli.json || !std::io::stdout().is_terminal();
+    let default_json = cli.json || !std::io::stdout().is_terminal();
+    // Config path/reset must remain usable with a malformed file. Protocol
+    // serving and completion output have their own fixed output contracts.
+    let settings = match &cli.command {
+        Some(Commands::Config { .. } | Commands::Serve { .. } | Commands::Completion { .. }) => None,
+        // Account commands use the premium endpoint and stored session, so a
+        // malformed public registry setting must not prevent signing out.
+        Some(Commands::Login { .. } | Commands::Whoami | Commands::Logout) => config::load().ok(),
+        _ => match config::load() {
+            Ok(settings) => Some(settings),
+            Err(error) => {
+                if default_json {
+                    println!("{}", serde_json::json!({"error": "config_error", "message": error.to_string()}));
+                } else {
+                    eprintln!("Configuration error: {error}");
+                }
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let no_color = resolve_no_color(cli.no_color)
+        || settings.as_ref().is_some_and(|settings| !settings.output.color);
+    let use_json = default_json || settings.as_ref().is_some_and(|settings| settings.output.json);
 
     // If no command, show help
     let Some(command) = cli.command else {
@@ -280,14 +498,14 @@ fn main() -> ExitCode {
 
     // Dispatch to command handlers
     match command {
-        Commands::List { category, tag, featured } => {
-            commands::list::run(category, tag, featured, use_json)
+        Commands::List { category, tag, featured, mine, saved, limit } => {
+            commands::list::run(category, tag, featured, mine, saved, limit, use_json)
         }
-        Commands::Search { query, limit } => {
-            commands::search::run(&query, limit, use_json)
+        Commands::Search { query, limit, category, tag } => {
+            commands::search::run(&query, limit, category.as_deref(), &tag, use_json)
         }
-        Commands::Show { id, raw } => {
-            commands::show::run(&id, raw, use_json)
+        Commands::Show { id, raw, prompt_source } => {
+            commands::show::run(&id, prompt_source, raw, use_json)
         }
         Commands::Categories => {
             commands::categories::run(use_json)
@@ -316,21 +534,54 @@ fn main() -> ExitCode {
         Commands::Status => {
             commands::status::run(use_json)
         }
-        Commands::Copy { id, fill } => {
-            commands::copy::run(&id, fill, use_json)
+        Commands::Login { timeout, .. } => commands::auth::login(timeout, use_json),
+        Commands::Whoami => commands::auth::whoami(use_json),
+        Commands::Logout => commands::auth::logout(use_json),
+        Commands::Copy { id, fill, variables, prompt_source } => {
+            commands::copy::run(&id, prompt_source, fill, variables, use_json)
         }
-        Commands::Export { ids, format, output_dir, stdout } => {
-            commands::export::run(ids, &format, output_dir, stdout, use_json)
+        Commands::Export { ids, all, workflow, inputs, fill, bundle, format, output_dir, stdout } => {
+            // A redirected --stdout is a document stream unless JSON was explicitly requested.
+            let json_output = cli.json || (use_json && !stdout);
+            commands::export::run(ids, all, workflow, inputs.as_deref(), fill, bundle, &format, output_dir, stdout, json_output)
+        }
+        Commands::ExportJsonl { path } => {
+            commands::recovery::run(
+                commands::recovery::RecoveryAction::Export(
+                    path.unwrap_or_else(commands::recovery::default_backup_path),
+                ),
+                use_json,
+            )
+        }
+        Commands::ImportJsonl { path } => {
+            commands::recovery::run(
+                commands::recovery::RecoveryAction::Import(
+                    path.unwrap_or_else(commands::recovery::default_backup_path),
+                ),
+                use_json,
+            )
+        }
+        Commands::Db { command: DatabaseCommand::Check } => {
+            commands::recovery::run(commands::recovery::RecoveryAction::Check, use_json)
         }
         Commands::Refresh => {
             commands::refresh::run(use_json)
         }
-        Commands::Render { id, fill, context } => {
-            commands::render::run(&id, fill, context, use_json)
+        Commands::Serve { show_config } => {
+            commands::serve::run(show_config)
         }
-        Commands::Suggest { task, limit, semantic } => {
-            commands::suggest::run(&task, limit, semantic, use_json)
+        Commands::Render { id, fill, context, stdin, max_context, variables, prompt_source } => {
+            commands::render::run(&id, prompt_source, fill, context, stdin, max_context, variables, use_json)
         }
+        Commands::Suggest { task, limit, semantic, category, tag } => {
+            commands::suggest::run(&task, limit, semantic, category.as_deref(), &tag, use_json)
+        }
+        Commands::Workflows => commands::workflows::list(use_json),
+        Commands::Workflow { id, inputs, fill } => commands::workflows::show(&id, inputs.as_deref(), fill, use_json),
+        Commands::Graph { action, format, include_meta } => {
+            commands::graph::run(&action, &format, include_meta, cli.json, use_json)
+        }
+        Commands::Impact { id } => commands::impact::run(&id, use_json),
         Commands::Bundles => {
             commands::bundles::list_bundles(use_json)
         }
@@ -348,7 +599,50 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_quick_start_help, resolve_no_color_from_sources};
+    use super::{Cli, Commands, DatabaseCommand, normalize_template_args, render_quick_start_help, resolve_no_color_from_sources};
+    use clap::Parser;
+
+    #[test]
+    fn template_flags_do_not_consume_fixed_options_or_their_values() {
+        let args = ["jfp", "--json", "render", "template", "--NAME=a=b", "--context", "notes.md", "--var", "STYLE=brief", "--max-context=50"];
+        let cli = Cli::try_parse_from(normalize_template_args(args.map(Into::into))).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Some(Commands::Render { variables, context, max_context, .. }) => {
+                assert_eq!(variables, vec!["NAME=a=b", "STYLE=brief"]);
+                assert_eq!(context.as_deref(), Some("notes.md"));
+                assert_eq!(max_context, 50);
+            }
+            _ => panic!("expected render"),
+        }
+        let args = ["jfp", "search", "--NAME=value"];
+        assert!(Cli::try_parse_from(normalize_template_args(args.map(Into::into))).is_err());
+        let args = ["jfp", "render", "template", "--json=false"];
+        assert!(Cli::try_parse_from(normalize_template_args(args.map(Into::into))).is_err());
+    }
+
+    #[test]
+    fn parses_recovery_commands_and_optional_backup_paths() {
+        let cli = Cli::try_parse_from(["jfp", "export-jsonl", "backup.jsonl", "--json"])
+            .expect("export command");
+        assert!(cli.json);
+        match cli.command {
+            Some(Commands::ExportJsonl { path: Some(path) }) => {
+                assert_eq!(path, std::path::PathBuf::from("backup.jsonl"));
+            }
+            _ => panic!("expected export-jsonl"),
+        }
+
+        let cli = Cli::try_parse_from(["jfp", "import-jsonl"]).expect("import command");
+        assert!(matches!(cli.command, Some(Commands::ImportJsonl { path: None })));
+
+        let cli = Cli::try_parse_from(["jfp", "db", "check"]).expect("check command");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Db { command: DatabaseCommand::Check })
+        ));
+        assert!(Cli::try_parse_from(["jfp", "db", "unknown"]).is_err());
+    }
 
     #[test]
     fn quick_start_help_includes_core_sections() {

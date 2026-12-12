@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect, useRef, type ComponentType, type MouseEvent } from "react";
+import { useState, useCallback, useEffect, useRef, useMemo, type ComponentType, type MouseEvent } from "react";
 import Link from "next/link";
 import { Copy, Check, Sparkles, Rocket, Code, FileText, Brain, Zap, Package, Star, ChevronRight } from "lucide-react";
 import { motion, AnimatePresence, useReducedMotion, useSpring, useMotionTemplate } from "framer-motion";
@@ -12,6 +12,7 @@ import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import type { Bundle, BundleIcon } from "@jeffreysprompts/core/prompts/bundles";
 import { useMousePosition } from "@/hooks/useMousePosition";
+import { useRegistry } from "@/contexts/registry-context";
 import { FeaturedContentBadge } from "@/components/featured/staff-pick-badge";
 
 // ============================================================================
@@ -45,16 +46,19 @@ const buildInstallCommand = (promptIds: string[]) => {
 interface BundleCardProps {
   bundle: Bundle;
   index?: number;
+  unavailable?: boolean;
 }
 
-export function BundleCard({ bundle, index = 0 }: BundleCardProps) {
+export function BundleCard({ bundle, index = 0, unavailable = false }: BundleCardProps) {
   const [copied, setCopied] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const { success, error } = useToast();
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prefersReducedMotion = useReducedMotion();
   const cardRef = useRef<HTMLDivElement>(null);
-  
+  const isTouch = useMemo(() => typeof window !== "undefined" && !window.matchMedia("(hover: hover)").matches, []);
+  const enableTilt = !prefersReducedMotion && !isTouch;
+
   const { motionPercentageX, motionPercentageY, handleMouseMove, resetMousePosition } = useMousePosition();
 
   // Spring configuration for smooth tilt
@@ -65,7 +69,7 @@ export function BundleCard({ bundle, index = 0 }: BundleCardProps) {
   const glowBackground = useMotionTemplate`radial-gradient(circle at ${motionPercentageX}% ${motionPercentageY}%, rgba(139, 92, 246, 0.1), transparent 70%)`;
 
   useEffect(() => {
-    if (!isHovered || prefersReducedMotion) {
+    if (!isHovered || !enableTilt) {
       rotateX.set(0);
       rotateY.set(0);
       return;
@@ -85,7 +89,7 @@ export function BundleCard({ bundle, index = 0 }: BundleCardProps) {
     });
 
     return () => { unsubX(); unsubY(); };
-  }, [isHovered, rotateX, rotateY, motionPercentageX, motionPercentageY, prefersReducedMotion]);
+  }, [isHovered, rotateX, rotateY, motionPercentageX, motionPercentageY, enableTilt]);
 
   useEffect(() => {
     return () => {
@@ -101,6 +105,7 @@ export function BundleCard({ bundle, index = 0 }: BundleCardProps) {
     async (e: MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      if (unavailable) return;
       try {
         const command = buildInstallCommand(bundle.promptIds);
         const result = await copyToClipboard(command);
@@ -120,7 +125,7 @@ export function BundleCard({ bundle, index = 0 }: BundleCardProps) {
         error("Failed to copy", "Please try again");
       }
     },
-    [bundle.promptIds, success, error]
+    [bundle.promptIds, unavailable, success, error]
   );
 
   return (
@@ -134,12 +139,12 @@ export function BundleCard({ bundle, index = 0 }: BundleCardProps) {
         ease: [0.23, 1, 0.32, 1],
       }}
       className="h-full perspective-1000"
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => {
+      onMouseEnter={enableTilt ? () => setIsHovered(true) : undefined}
+      onMouseLeave={enableTilt ? () => {
         setIsHovered(false);
         resetMousePosition();
-      }}
-      onMouseMove={handleMouseMove}
+      } : undefined}
+      onMouseMove={enableTilt ? handleMouseMove : undefined}
     >
       <motion.div
         style={{
@@ -159,7 +164,7 @@ export function BundleCard({ bundle, index = 0 }: BundleCardProps) {
           )}
         >
           {/* Dynamic Glow */}
-          {!prefersReducedMotion && (
+          {enableTilt && (
             <motion.div
               className="absolute inset-0 pointer-events-none z-0"
               style={{ background: glowBackground }}
@@ -195,6 +200,11 @@ export function BundleCard({ bundle, index = 0 }: BundleCardProps) {
               {bundle.description}
             </p>
 
+            {unavailable && (
+              <p role="status" className="mb-3 text-sm text-amber-700 dark:text-amber-400">
+                Some prompts are unavailable in this catalog.
+              </p>
+            )}
             <div className="flex flex-wrap gap-2">
               {bundle.promptIds.slice(0, 3).map((id) => (
                 <motion.span
@@ -234,6 +244,7 @@ export function BundleCard({ bundle, index = 0 }: BundleCardProps) {
                     variant="ghost"
                     className="h-9 px-4 rounded-full text-xs font-bold transition-all"
                     onClick={handleCopyInstall}
+                    disabled={unavailable}
                   >
                     <AnimatePresence mode="wait">
                       {copied ? (
@@ -266,6 +277,36 @@ export function BundleCard({ bundle, index = 0 }: BundleCardProps) {
         </Card>
       </motion.div>
     </motion.div>
+  );
+}
+
+export function BundleGrid() {
+  const { bundles, promptsMap } = useRegistry();
+  const sortedBundles = [...bundles].sort((a, b) => {
+    if (a.featured && !b.featured) return -1;
+    if (!a.featured && b.featured) return 1;
+    return a.title.localeCompare(b.title);
+  });
+
+  if (!sortedBundles.length) {
+    return (
+      <div className="text-center py-12">
+        <p className="text-neutral-500 dark:text-neutral-400">No bundles available yet.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+      {sortedBundles.map((bundle, index) => (
+        <BundleCard
+          key={bundle.id}
+          bundle={bundle}
+          index={index}
+          unavailable={bundle.promptIds.some((id) => !promptsMap.has(id))}
+        />
+      ))}
+    </div>
   );
 }
 

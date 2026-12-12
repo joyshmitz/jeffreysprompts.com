@@ -1,7 +1,10 @@
-import { describe, it, expect } from "vitest";
-import { NextRequest } from "next/server";
-import { GET, POST } from "./route";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { NextRequest, NextResponse } from "next/server";
+import { DELETE, GET, POST } from "./route";
 import { USER_ID_COOKIE_NAME, createUserIdCookieValue } from "@/lib/user-id";
+import * as ratingStore from "@/lib/ratings/rating-store";
+import * as rateLimit from "@/lib/rate-limit";
+import * as moderation from "@/lib/moderation/moderation-http";
 
 type NextRequestInit = NonNullable<ConstructorParameters<typeof NextRequest>[1]>;
 
@@ -39,6 +42,15 @@ function makeRequest(url: string, init?: NextRequestInit): NextRequest {
 }
 
 describe("ratings API route", () => {
+  let clientNumber = 0;
+  beforeEach(() => {
+    // Keep the real quota implementation; isolate each visitor between cases.
+    vi.spyOn(rateLimit, "getTrustedClientIp").mockReturnValue(`192.0.2.${++clientNumber}`);
+    (globalThis as unknown as Record<string, unknown>)["__jfp_rating_store__"] = undefined;
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
   it("returns validation errors for missing contentType/contentId", async () => {
     const request = makeRequest("http://localhost/api/ratings?contentId=missing-type");
     const response = await GET(request);
@@ -82,6 +94,8 @@ describe("ratings API route", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("Cache-Control")).toContain("private");
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    expect(response.headers.get("Vary")).toBe("Cookie");
   });
 
   it("rejects invalid JSON bodies", async () => {
@@ -97,7 +111,52 @@ describe("ratings API route", () => {
     expect(payload.error).toBe("Invalid JSON body.");
   });
 
-  it("accepts rating submissions and updates summary", async () => {
+  it.each([null, [], "not an object", 42, true])("rejects non-object JSON body %j without creating a vote", async (body) => {
+    const submit = vi.spyOn(ratingStore, "submitRating");
+    const request = makeRequest("http://localhost/api/ratings", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const response = await POST(request);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Invalid JSON body." });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("returns an uncached retryable error when the summary backend fails", async () => {
+    vi.spyOn(ratingStore, "getRatingSummary").mockRejectedValue(new ratingStore.RatingStoreUnavailableError());
+    const response = await GET(makeRequest("http://localhost/api/ratings?contentType=prompt&contentId=idea-wizard"));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("Retry-After")).toBe("5");
+    const body = await response.json();
+    expect(body.error).toContain("temporarily unavailable");
+    expect(body.summary).toBeUndefined();
+  });
+
+  it("does not disguise a failed per-user read as an unrated visitor", async () => {
+    vi.spyOn(ratingStore, "getUserRating").mockRejectedValue(new ratingStore.RatingStoreUnavailableError());
+    const response = await GET(makeRequest("http://localhost/api/ratings?contentType=prompt&contentId=idea-wizard", {
+      headers: { cookie: `${USER_ID_COOKIE_NAME}=${createUserIdCookieValue("reader")}` },
+    }));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect((await response.json()).userRating).toBeUndefined();
+  });
+
+  it("does not acknowledge or issue an identity cookie for an unpersisted vote", async () => {
+    vi.spyOn(ratingStore, "submitRating").mockRejectedValue(new ratingStore.RatingStoreUnavailableError());
+    const response = await POST(makeRequest("http://localhost/api/ratings", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contentType: "prompt", contentId: "idea-wizard", value: "up" }),
+    }));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("Retry-After")).toBe("5");
+    expect(response.headers.get("Set-Cookie")).toBeNull();
+    expect((await response.json()).success).toBeUndefined();
+  });
+
+  it.each(["prompt", "community-prompt"])("persists %s votes and reads back the user rating", async (contentType) => {
     const contentId = "prompt-3";
     const submitRequest = makeRequest("http://localhost/api/ratings", {
       method: "POST",
@@ -106,7 +165,7 @@ describe("ratings API route", () => {
         cookie: `${USER_ID_COOKIE_NAME}=${createUserIdCookieValue("user-3")}`,
       },
       body: JSON.stringify({
-        contentType: "prompt",
+        contentType,
         contentId,
         value: "up",
       }),
@@ -116,11 +175,12 @@ describe("ratings API route", () => {
     const submitPayload = await submitResponse.json();
 
     expect(submitResponse.status).toBe(200);
+    expect(submitResponse.headers.get("Cache-Control")).toBe("no-store");
     expect(submitPayload.success).toBe(true);
     expect(submitPayload.summary.total).toBe(1);
 
     const getRequest = makeRequest(
-      `http://localhost/api/ratings?contentType=prompt&contentId=${contentId}`,
+      `http://localhost/api/ratings?contentType=${contentType}&contentId=${contentId}`,
       {
         headers: {
           cookie: `${USER_ID_COOKIE_NAME}=${createUserIdCookieValue("user-3")}`,
@@ -132,5 +192,142 @@ describe("ratings API route", () => {
 
     expect(getPayload.summary.total).toBe(1);
     expect(getPayload.userRating).toBe("up");
+  });
+
+  function deletion(body: unknown, userId?: string, cookieValue?: string) {
+    return makeRequest("http://localhost/api/ratings", {
+      method: "DELETE",
+      headers: {
+        "Content-Type": "application/json",
+        ...(userId || cookieValue ? {
+          cookie: `${USER_ID_COOKIE_NAME}=${cookieValue ?? createUserIdCookieValue(userId!)}`,
+        } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it("removes the signed visitor's vote and returns the persisted summary", async () => {
+    const target = { contentType: "prompt" as const, contentId: "removable-prompt" };
+    await ratingStore.submitRating({ ...target, userId: "voter", value: "up" });
+    await ratingStore.submitRating({ ...target, userId: "other-voter", value: "down" });
+
+    const response = await DELETE(deletion(target, "voter"));
+    const payload = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(response.headers.get("Set-Cookie")).toBeNull();
+    expect(payload).toMatchObject({
+      success: true, rating: null,
+      summary: { ...target, upvotes: 0, downvotes: 1, total: 1, approvalRate: 0 },
+    });
+    expect(await ratingStore.getUserRating({ ...target, userId: "voter" })).toBeNull();
+    expect(await ratingStore.getUserRating({ ...target, userId: "other-voter" })).toBe("down");
+
+    const refreshed = await GET(makeRequest(
+      "http://localhost/api/ratings?contentType=prompt&contentId=removable-prompt",
+      { headers: { cookie: `${USER_ID_COOKIE_NAME}=${createUserIdCookieValue("voter")}` } },
+    ));
+    expect(await refreshed.json()).toEqual({ summary: payload.summary, userRating: null });
+  });
+
+  it("can remove the final vote repeatedly without negative or stale counts", async () => {
+    const target = { contentType: "prompt" as const, contentId: "last-vote" };
+    await ratingStore.submitRating({ ...target, userId: "voter", value: "down" });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await DELETE(deletion(target, "voter"));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        success: true, rating: null,
+        summary: { ...target, upvotes: 0, downvotes: 0, total: 0, approvalRate: 0, lastUpdated: null },
+      });
+    }
+  });
+
+  it.each([undefined, "victim", "victim.invalid"])(
+    "requires signed ownership and never creates a removal identity (%s)",
+    async (cookieValue) => {
+      const target = { contentType: "prompt" as const, contentId: "protected-vote" };
+      await ratingStore.submitRating({ ...target, userId: "victim", value: "up" });
+      const remove = vi.spyOn(ratingStore, "removeRating");
+      const response = await DELETE(deletion({ ...target, userId: "victim" }, undefined, cookieValue));
+      expect(response.status).toBe(401);
+      expect(response.headers.get("Cache-Control")).toContain("no-store");
+      expect(response.headers.get("Set-Cookie")).toBeNull();
+      expect(remove).not.toHaveBeenCalled();
+      expect(await ratingStore.getUserRating({ ...target, userId: "victim" })).toBe("up");
+    },
+  );
+
+  it("ignores body ownership and removes only the caller's own vote", async () => {
+    const target = { contentType: "prompt" as const, contentId: "two-voters" };
+    await ratingStore.submitRating({ ...target, userId: "caller", value: "down" });
+    await ratingStore.submitRating({ ...target, userId: "victim", value: "up" });
+    const response = await DELETE(deletion({ ...target, userId: "victim" }, "caller"));
+    expect(response.status).toBe(200);
+    expect(await ratingStore.getUserRating({ ...target, userId: "caller" })).toBeNull();
+    expect(await ratingStore.getUserRating({ ...target, userId: "victim" })).toBe("up");
+    expect((await response.json()).summary).toMatchObject({ upvotes: 1, downvotes: 0, total: 1 });
+  });
+
+  it("allows restricted visitors to withdraw their own vote", async () => {
+    const target = { contentType: "prompt" as const, contentId: "restricted-voter" };
+    await ratingStore.submitRating({ ...target, userId: "voter", value: "up" });
+    const writeAccess = vi.spyOn(moderation, "checkCommunityWriteAccess")
+      .mockResolvedValue(NextResponse.json({ error: "Restricted" }, { status: 403 }));
+    const response = await DELETE(deletion(target, "voter"));
+    expect(response.status).toBe(200);
+    expect(writeAccess).not.toHaveBeenCalled();
+    expect(await ratingStore.getUserRating({ ...target, userId: "voter" })).toBeNull();
+  });
+
+  it.each([null, [], "invalid", 42, {}, { contentType: "invalid", contentId: "id" },
+    { contentType: "prompt", contentId: "x".repeat(201) }])(
+    "rejects malformed removal payload %j without changing any vote",
+    async (body) => {
+      const remove = vi.spyOn(ratingStore, "removeRating");
+      const response = await DELETE(deletion(body, "voter"));
+      expect(response.status).toBe(400);
+      expect(response.headers.get("Cache-Control")).toContain("no-store");
+      expect(remove).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects invalid JSON in a removal request", async () => {
+    const response = await DELETE(makeRequest("http://localhost/api/ratings", {
+      method: "DELETE", headers: { "Content-Type": "application/json" }, body: "{",
+    }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Invalid JSON body." });
+  });
+
+  it("does not acknowledge removal when persistence fails", async () => {
+    vi.spyOn(ratingStore, "removeRating").mockRejectedValue(new ratingStore.RatingStoreUnavailableError());
+    const response = await DELETE(deletion({ contentType: "prompt", contentId: "idea-wizard" }, "voter"));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("Retry-After")).toBe("5");
+    expect(response.headers.get("Set-Cookie")).toBeNull();
+    expect((await response.json()).success).toBeUndefined();
+  });
+
+  it("shares the mutation quota between setting and removing ratings", async () => {
+    const target = { contentType: "prompt" as const, contentId: "quota-prompt" };
+    for (let attempt = 0; attempt < 30; attempt++) {
+      expect((await DELETE(deletion(target, "voter"))).status).toBe(200);
+    }
+    const response = await POST(makeRequest("http://localhost/api/ratings", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie: `${USER_ID_COOKIE_NAME}=${createUserIdCookieValue("voter")}`,
+      },
+      body: JSON.stringify({ ...target, value: "up" }),
+    }));
+    expect(response.status).toBe(429);
+    expect(Number(response.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    expect(await ratingStore.getUserRating({ ...target, userId: "voter" })).toBeNull();
   });
 });

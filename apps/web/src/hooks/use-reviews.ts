@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useEffect, useRef } from "react";
 import type { Review, ReviewSummary, RatingContentType, ReviewSortBy } from "@/lib/reviews/review-store";
+import { communityMutationError, ModerationRestrictionError } from "@/lib/moderation/moderation-client";
 
 interface ReviewsState {
   reviews: Review[];
@@ -15,6 +16,7 @@ interface ReviewsState {
   };
   loading: boolean;
   error: string | null;
+  moderationRestricted: boolean;
 }
 
 interface UseReviewsOptions {
@@ -44,6 +46,7 @@ export function useReviews({
     pagination: { total: 0, limit, offset: 0, hasMore: false },
     loading: true,
     error: null,
+    moderationRestricted: false,
   });
 
   // Ref to track mounted state for safe state updates after async operations
@@ -74,6 +77,7 @@ export function useReviews({
             pagination: data.pagination,
             loading: false,
             error: null,
+            moderationRestricted: false,
           }));
         }
       } catch (err) {
@@ -84,6 +88,7 @@ export function useReviews({
             ...prev,
             loading: false,
             error: err instanceof Error ? err.message : "Unknown error",
+            moderationRestricted: err instanceof ModerationRestrictionError,
           }));
         }
       }
@@ -97,7 +102,7 @@ export function useReviews({
       content: string;
       displayName?: string;
     }): Promise<boolean> => {
-      setState((prev) => ({ ...prev, loading: true, error: null }));
+      setState((prev) => ({ ...prev, loading: true, error: null, moderationRestricted: false }));
 
       try {
         const res = await fetch("/api/reviews", {
@@ -111,14 +116,8 @@ export function useReviews({
         });
 
         if (!res.ok) {
-          let errorMessage = "Failed to submit review";
-          try {
-            const data = await res.json();
-            errorMessage = data.error || errorMessage;
-          } catch {
-            // Response wasn't JSON, use default error
-          }
-          throw new Error(errorMessage);
+          const data: unknown = await res.json().catch(() => null);
+          throw communityMutationError(res.status, data, "Failed to submit review");
         }
 
         const data = await res.json();
@@ -138,6 +137,7 @@ export function useReviews({
             : prev.pagination,
           loading: false,
           error: null,
+          moderationRestricted: false,
         }));
         return true;
       } catch (err) {
@@ -145,6 +145,7 @@ export function useReviews({
           ...prev,
           loading: false,
           error: err instanceof Error ? err.message : "Unknown error",
+          moderationRestricted: err instanceof ModerationRestrictionError,
         }));
         return false;
       }
@@ -155,7 +156,7 @@ export function useReviews({
   const deleteReview = useCallback(async (): Promise<boolean> => {
     if (!state.userReview) return false;
 
-    setState((prev) => ({ ...prev, loading: true, error: null }));
+    setState((prev) => ({ ...prev, loading: true, error: null, moderationRestricted: false }));
 
     try {
       const res = await fetch(`/api/reviews/${state.userReview.id}`, {
@@ -173,23 +174,34 @@ export function useReviews({
         throw new Error(errorMessage);
       }
 
-      setState((prev) => ({
-        ...prev,
-        reviews: prev.reviews.filter((r) => r.id !== prev.userReview?.id),
-        userReview: null,
-        pagination: {
-          ...prev.pagination,
-          total: Math.max(0, prev.pagination.total - 1),
-        },
-        loading: false,
-        error: null,
-      }));
+      const data = await res.json();
+      setState((prev) => {
+        const nextTotal = Math.max(0, prev.pagination.total - 1);
+        const nextOffset = Math.max(0, prev.pagination.offset - 1);
+
+        return {
+          ...prev,
+          reviews: prev.reviews.filter((r) => r.id !== prev.userReview?.id),
+          summary: data.summary ?? prev.summary,
+          userReview: null,
+          pagination: {
+            ...prev.pagination,
+            total: nextTotal,
+            offset: nextOffset,
+            hasMore: nextTotal > nextOffset + prev.pagination.limit,
+          },
+          loading: false,
+          error: null,
+          moderationRestricted: false,
+        };
+      });
       return true;
     } catch (err) {
       setState((prev) => ({
         ...prev,
         loading: false,
         error: err instanceof Error ? err.message : "Unknown error",
+        moderationRestricted: err instanceof ModerationRestrictionError,
       }));
       return false;
     }
@@ -227,20 +239,26 @@ interface UseReviewVoteOptions {
 
 interface UseReviewVoteReturn {
   userVote: { isHelpful: boolean } | null;
+  review: Review | null;
   loading: boolean;
   error: string | null;
+  moderationRestricted: boolean;
   vote: (isHelpful: boolean) => Promise<boolean>;
 }
 
 export function useReviewVote({ reviewId }: UseReviewVoteOptions): UseReviewVoteReturn {
   const [state, setState] = useState<{
     userVote: { isHelpful: boolean } | null;
+    review: Review | null;
     loading: boolean;
     error: string | null;
+    moderationRestricted: boolean;
   }>({
     userVote: null,
+    review: null,
     loading: true,
     error: null,
+    moderationRestricted: false,
   });
 
   // Ref to track mounted state for safe state updates after async operations
@@ -256,8 +274,10 @@ export function useReviewVote({ reviewId }: UseReviewVoteOptions): UseReviewVote
       if (mountedRef.current) {
         setState({
           userVote: data.vote,
+          review: null,
           loading: false,
           error: null,
+          moderationRestricted: false,
         });
       }
     } catch (err) {
@@ -268,6 +288,7 @@ export function useReviewVote({ reviewId }: UseReviewVoteOptions): UseReviewVote
           ...prev,
           loading: false,
           error: err instanceof Error ? err.message : "Unknown error",
+          moderationRestricted: err instanceof ModerationRestrictionError,
         }));
       }
     }
@@ -275,7 +296,7 @@ export function useReviewVote({ reviewId }: UseReviewVoteOptions): UseReviewVote
 
   const vote = useCallback(
     async (isHelpful: boolean): Promise<boolean> => {
-      setState((prev) => ({ ...prev, loading: true, error: null }));
+      setState((prev) => ({ ...prev, loading: true, error: null, moderationRestricted: false }));
 
       try {
         const res = await fetch(`/api/reviews/${reviewId}/vote`, {
@@ -285,21 +306,17 @@ export function useReviewVote({ reviewId }: UseReviewVoteOptions): UseReviewVote
         });
 
         if (!res.ok) {
-          let errorMessage = "Failed to submit vote";
-          try {
-            const data = await res.json();
-            errorMessage = data.error || errorMessage;
-          } catch {
-            // Response wasn't JSON, use default error
-          }
-          throw new Error(errorMessage);
+          const data: unknown = await res.json().catch(() => null);
+          throw communityMutationError(res.status, data, "Failed to submit vote");
         }
 
         const data = await res.json();
         setState({
           userVote: { isHelpful: data.vote.isHelpful },
+          review: data.review ?? null,
           loading: false,
           error: null,
+          moderationRestricted: false,
         });
         return true;
       } catch (err) {
@@ -307,6 +324,7 @@ export function useReviewVote({ reviewId }: UseReviewVoteOptions): UseReviewVote
           ...prev,
           loading: false,
           error: err instanceof Error ? err.message : "Unknown error",
+          moderationRestricted: err instanceof ModerationRestrictionError,
         }));
         return false;
       }

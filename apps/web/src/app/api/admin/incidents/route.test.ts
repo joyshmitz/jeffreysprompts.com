@@ -3,9 +3,11 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
+import { randomUUID } from "node:crypto";
 import { GET, POST, PUT } from "./route";
 
-const TOKEN = "test-admin-token";
+const TOKEN = randomUUID();
+const NO_STORE = "no-store";
 
 function authedRequest(
   url: string,
@@ -13,12 +15,12 @@ function authedRequest(
 ): NextRequest {
   const headers = new Headers(init?.headers);
   headers.set("authorization", `Bearer ${TOKEN}`);
-  return new NextRequest(url, { ...init, headers });
+  return new NextRequest(url, { ...init, headers, signal: (init as unknown as Record<string, unknown>)?.signal || undefined } as unknown as Record<string, unknown>);
 }
 
 function clearStore() {
   const g = globalThis as unknown as Record<string, unknown>;
-  delete g["__jfp_status_store__"];
+  delete g["__jfp_incident_store__"];
 }
 
 describe("/api/admin/incidents", () => {
@@ -43,6 +45,7 @@ describe("/api/admin/incidents", () => {
     it("returns 401 without token", async () => {
       const res = await GET(new NextRequest("http://localhost/api/admin/incidents"));
       expect(res.status).toBe(401);
+      expect(res.headers.get("cache-control")).toBe(NO_STORE);
     });
 
     it("returns 403 for wrong role", async () => {
@@ -54,6 +57,7 @@ describe("/api/admin/incidents", () => {
     it("returns incidents list", async () => {
       const res = await GET(authedRequest("http://localhost/api/admin/incidents"));
       expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe(NO_STORE);
       const data = await res.json();
       expect(data.incidents).toBeDefined();
       expect(typeof data.total).toBe("number");
@@ -88,6 +92,18 @@ describe("/api/admin/incidents", () => {
         })
       );
       expect(res.status).toBe(400);
+      expect(res.headers.get("cache-control")).toBe(NO_STORE);
+    });
+
+    it("returns 400 for non-object JSON body", async () => {
+      const res = await POST(
+        authedRequest("http://localhost/api/admin/incidents", {
+          method: "POST",
+          body: JSON.stringify(null),
+          headers: { "content-type": "application/json" },
+        })
+      );
+      expect(res.status).toBe(400);
     });
 
     it("returns 400 for invalid impact", async () => {
@@ -95,6 +111,33 @@ describe("/api/admin/incidents", () => {
         authedRequest("http://localhost/api/admin/incidents", {
           method: "POST",
           body: JSON.stringify({ title: "test", impact: "extreme", message: "msg" }),
+          headers: { "content-type": "application/json" },
+        })
+      );
+      expect(res.status).toBe(400);
+    });
+
+    it("returns 400 for blank title or message", async () => {
+      const res = await POST(
+        authedRequest("http://localhost/api/admin/incidents", {
+          method: "POST",
+          body: JSON.stringify({ title: "   ", impact: "minor", message: "   " }),
+          headers: { "content-type": "application/json" },
+        })
+      );
+      expect(res.status).toBe(400);
+    });
+
+    it("returns 400 for malformed affected components", async () => {
+      const res = await POST(
+        authedRequest("http://localhost/api/admin/incidents", {
+          method: "POST",
+          body: JSON.stringify({
+            title: "Database outage",
+            impact: "major",
+            message: "Primary DB is down",
+            affectedComponents: "database",
+          }),
           headers: { "content-type": "application/json" },
         })
       );
@@ -115,6 +158,7 @@ describe("/api/admin/incidents", () => {
         })
       );
       expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe(NO_STORE);
       const data = await res.json();
       expect(data.success).toBe(true);
       expect(data.incident).toBeDefined();
@@ -128,6 +172,18 @@ describe("/api/admin/incidents", () => {
         authedRequest("http://localhost/api/admin/incidents", {
           method: "PUT",
           body: JSON.stringify({}),
+          headers: { "content-type": "application/json" },
+        })
+      );
+      expect(res.status).toBe(400);
+      expect(res.headers.get("cache-control")).toBe(NO_STORE);
+    });
+
+    it("returns 400 for non-object JSON body", async () => {
+      const res = await PUT(
+        authedRequest("http://localhost/api/admin/incidents", {
+          method: "PUT",
+          body: JSON.stringify(null),
           headers: { "content-type": "application/json" },
         })
       );

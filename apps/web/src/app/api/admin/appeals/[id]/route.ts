@@ -1,190 +1,62 @@
 import { NextRequest, NextResponse } from "next/server";
-import { checkAdminPermission } from "@/lib/admin/permissions";
-import {
-  getAppeal,
-  updateAppealStatus,
-  type AppealStatus,
-} from "@/lib/moderation/appeal-store";
-import {
-  getModerationAction,
-  reverseModerationAction,
-  getModerationReasonLabel,
-  getActionTypeLabel,
-} from "@/lib/moderation/action-store";
+import { checkAdminPermission, PERMISSIONS } from "@/lib/admin/permissions";
+import { createAppealRepository, appealDecisionSchema } from "@/lib/moderation/appeal-repository";
+import { withAppealStore } from "@/lib/moderation/appeal-http";
+import { getModerationReasonLabel, getActionTypeLabel } from "@/lib/moderation/action-store";
+import { getModerationAction, ModerationStoreUnavailableError } from "@/lib/moderation/action-repository";
 
-const ADMIN_HEADERS = { "Cache-Control": "no-store" };
+interface Context { params: Promise<{ id: string }> }
 
-/**
- * GET /api/admin/appeals/[id]
- * Get a specific appeal with full details.
- */
-export async function GET(
-  request: NextRequest,
-  context: { params: Promise<{ id: string }> }
-) {
+/** Authenticated inspection of a durable appeal and its original action. */
+export const GET = withAppealStore(async function GET(request: NextRequest, context: Context) {
   const auth = checkAdminPermission(request, "content.moderate");
-  if (!auth.ok) {
-    const status = auth.reason === "unauthorized" ? 401 : 403;
-    return NextResponse.json(
-      { error: auth.reason ?? "forbidden" },
-      { status }
-    );
-  }
-
-  const { id } = await context.params;
-  const appeal = getAppeal(id);
-
-  if (!appeal) {
-    return NextResponse.json({ error: "Appeal not found." }, { status: 404 });
-  }
-
-  const action = getModerationAction(appeal.actionId);
-  const now = Date.now();
-  const deadline = new Date(appeal.deadlineAt).getTime();
-  const isOverdue = (appeal.status === "pending" || appeal.status === "under_review") && now > deadline;
-
+  if (!auth.ok) return NextResponse.json({ error: auth.reason ?? "forbidden" }, { status: auth.reason === "unauthorized" ? 401 : 403 });
+  const appeal = await createAppealRepository().get((await context.params).id);
+  if (!appeal) return NextResponse.json({ error: "Appeal not found." }, { status: 404 });
+  const action = await getModerationAction(appeal.actionId);
+  if (action && action.userId !== appeal.userId) throw new ModerationStoreUnavailableError();
   return NextResponse.json({
+    permissions: { canReverseAction: PERMISSIONS["users.suspend"].includes(auth.role) },
     appeal: {
-      id: appeal.id,
-      actionId: appeal.actionId,
-      userId: appeal.userId,
-      userEmail: appeal.userEmail,
-      userName: appeal.userName,
-      explanation: appeal.explanation,
-      status: appeal.status,
-      submittedAt: appeal.submittedAt,
-      deadlineAt: appeal.deadlineAt,
-      reviewedAt: appeal.reviewedAt,
-      reviewedBy: appeal.reviewedBy,
-      adminResponse: appeal.adminResponse,
-      isOverdue,
+      id: appeal.id, actionId: appeal.actionId, userId: appeal.userId,
+      userEmail: appeal.userEmail, userName: appeal.userName, explanation: appeal.explanation,
+      status: appeal.status, submittedAt: appeal.submittedAt, deadlineAt: appeal.deadlineAt,
+      reviewedAt: appeal.reviewedAt, reviewedBy: appeal.reviewedBy, adminResponse: appeal.adminResponse,
+      approvalPending: appeal.approvalPending,
+      isOverdue: (appeal.status === "pending" || appeal.status === "under_review") && Date.now() > Date.parse(appeal.deadlineAt),
     },
-    action: action
-      ? {
-          id: action.id,
-          userId: action.userId,
-          actionType: action.actionType,
-          actionTypeLabel: getActionTypeLabel(action.actionType),
-          reason: action.reason,
-          reasonLabel: getModerationReasonLabel(action.reason),
-          details: action.details,
-          internalNotes: action.internalNotes,
-          startsAt: action.startsAt,
-          endsAt: action.endsAt,
-          performedBy: action.performedBy,
-          createdAt: action.createdAt,
-          reversedAt: action.reversedAt,
-        }
-      : null,
-  }, { headers: ADMIN_HEADERS });
-}
-
-/**
- * PATCH /api/admin/appeals/[id]
- * Update appeal status (approve, deny, mark under review).
- *
- * Body:
- * - status: "under_review" | "approved" | "denied"
- * - adminResponse: string (required for approved/denied)
- * - reverseAction: boolean (optional, if approved and we should reverse the moderation action)
- */
-export async function PATCH(
-  request: NextRequest,
-  context: { params: Promise<{ id: string }> }
-) {
-  const auth = checkAdminPermission(request, "content.moderate");
-  if (!auth.ok) {
-    const status = auth.reason === "unauthorized" ? 401 : 403;
-    return NextResponse.json(
-      { error: auth.reason ?? "forbidden" },
-      { status }
-    );
-  }
-
-  const { id } = await context.params;
-  const appeal = getAppeal(id);
-
-  if (!appeal) {
-    return NextResponse.json({ error: "Appeal not found." }, { status: 404 });
-  }
-
-  let payload: {
-    status?: string;
-    adminResponse?: string;
-    reverseAction?: boolean;
-  };
-
-  try {
-    payload = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
-  }
-
-  const newStatus = payload.status as AppealStatus;
-  const adminResponse = payload.adminResponse?.trim() ?? "";
-  const reverseAction = payload.reverseAction === true;
-
-  // Validate status
-  const validStatuses: AppealStatus[] = ["under_review", "approved", "denied"];
-  if (!newStatus || !validStatuses.includes(newStatus)) {
-    return NextResponse.json(
-      { error: `Status must be one of: ${validStatuses.join(", ")}` },
-      { status: 400 }
-    );
-  }
-
-  // Require admin response for final decisions
-  if ((newStatus === "approved" || newStatus === "denied") && !adminResponse) {
-    return NextResponse.json(
-      { error: "Admin response is required for final decisions." },
-      { status: 400 }
-    );
-  }
-
-  // Can't change already-decided appeals
-  if (appeal.status === "approved" || appeal.status === "denied") {
-    return NextResponse.json(
-      { error: "This appeal has already been decided and cannot be modified." },
-      { status: 400 }
-    );
-  }
-
-  // Update the appeal
-  const updated = updateAppealStatus({
-    appealId: id,
-    status: newStatus,
-    reviewedBy: auth.role,
-    adminResponse: adminResponse || null,
+    action: action ? {
+      id: action.id, userId: action.userId, actionType: action.actionType, actionTypeLabel: getActionTypeLabel(action.actionType),
+      reason: action.reason, reasonLabel: getModerationReasonLabel(action.reason), details: action.details,
+      internalNotes: action.internalNotes, startsAt: action.startsAt, endsAt: action.endsAt,
+      performedBy: action.performedBy, createdAt: action.createdAt, reversedAt: action.reversedAt,
+    } : null,
   });
+});
 
-  if (!updated) {
-    return NextResponse.json({ error: "Failed to update appeal." }, { status: 500 });
+/** Decide an appeal or resume its previously saved approval after an outage. */
+export const PATCH = withAppealStore(async function PATCH(request: NextRequest, context: Context) {
+  const auth = checkAdminPermission(request, "content.moderate");
+  if (!auth.ok) return NextResponse.json({ error: auth.reason ?? "forbidden" }, { status: auth.reason === "unauthorized" ? 401 : 403 });
+  const parsed = appealDecisionSchema.safeParse(await request.json());
+  if (!parsed.success) return NextResponse.json({ error: parsed.error.issues[0]?.message ?? "Invalid appeal decision." }, { status: 400 });
+  const decision = parsed.data;
+  if ("resumeApproval" in decision || (decision.status === "approved" && decision.reverseAction)) {
+    const restrictionAuth = checkAdminPermission(request, "users.suspend");
+    if (!restrictionAuth.ok) return NextResponse.json({ error: restrictionAuth.reason ?? "forbidden" }, { status: restrictionAuth.reason === "unauthorized" ? 401 : 403 });
   }
-
-  // If approved and reverseAction is true, reverse the moderation action
-  let actionReversed = false;
-  if (newStatus === "approved" && reverseAction) {
-    const action = getModerationAction(appeal.actionId);
-    if (action && !action.reversedAt) {
-      const reversed = reverseModerationAction({
-        actionId: appeal.actionId,
-        reversedBy: `appeal:${auth.role}`,
-        reason: `Appeal approved: ${adminResponse}`,
-      });
-      actionReversed = !!reversed;
-    }
-  }
-
+  const result = await createAppealRepository().review({
+    appealId: (await context.params).id, reviewedBy: auth.role, decision,
+  });
+  if (!result) return NextResponse.json({ error: "Appeal not found." }, { status: 404 });
+  const { appeal, actionReversed } = result;
   return NextResponse.json({
     success: true,
     appeal: {
-      id: updated.id,
-      status: updated.status,
-      reviewedAt: updated.reviewedAt,
-      reviewedBy: updated.reviewedBy,
-      adminResponse: updated.adminResponse,
+      id: appeal.id, status: appeal.status, reviewedAt: appeal.reviewedAt,
+      reviewedBy: appeal.reviewedBy, adminResponse: appeal.adminResponse, approvalPending: appeal.approvalPending,
     },
     actionReversed,
-    message: `Appeal has been ${newStatus === "under_review" ? "marked for review" : newStatus}.`,
-  }, { headers: ADMIN_HEADERS });
-}
+    message: appeal.status === "under_review" ? "Appeal marked for review." : "Appeal has been " + appeal.status + ".",
+  });
+});

@@ -3,13 +3,19 @@ import { createHash } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getPrompt } from "@jeffreysprompts/core/prompts/registry";
 import { generatePromptMarkdown } from "@jeffreysprompts/core/export/markdown";
-import { generateSkillMd } from "@jeffreysprompts/core/export/skills";
+import { generateSkillMd } from "@jeffreysprompts/core/export/skill-document";
 import type { Prompt } from "@jeffreysprompts/core/prompts/types";
+import { createRateLimiter, getTrustedClientIp } from "@/lib/rate-limit";
+import { compileExport, ExportError, MAX_EXPORT_BYTES, MAX_EXPORT_IDS } from "@/lib/export-request";
 
 // Ensure this runs in a Node.js runtime (JSZip + core export helpers rely on Node APIs).
 export const runtime = "nodejs";
 
-const MAX_IDS = 200;
+const exportRateLimiter = createRateLimiter({
+  name: "export",
+  windowMs: 60 * 1000, // 1 minute
+  maxRequests: 30, // Limit exports per IP to 30/min
+});
 
 function parseIds(raw: string | null): string[] {
   if (!raw) return [];
@@ -17,7 +23,7 @@ function parseIds(raw: string | null): string[] {
     .split(",")
     .map((id) => id.trim())
     .filter(Boolean)
-    .slice(0, MAX_IDS);
+    .slice(0, MAX_EXPORT_IDS);
 }
 
 function safeIdForFilename(id: string): string {
@@ -36,6 +42,18 @@ function safeDownloadName(name: string): string {
 }
 
 export async function GET(request: NextRequest) {
+  const clientIp = getTrustedClientIp(request);
+  const rateLimit = await exportRateLimiter.check(clientIp);
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: "Too many requests", message: "Please try again later." },
+      {
+        status: 429,
+        headers: { "Retry-After": String(rateLimit.retryAfterSeconds) },
+      }
+    );
+  }
+
   const { searchParams } = new URL(request.url);
 
   const format = searchParams.get("format");
@@ -125,4 +143,73 @@ export async function GET(request: NextRequest) {
       "Cache-Control": "public, max-age=3600",
     },
   });
+}
+
+
+/**
+ * Export a compiled prompt or an ordered workflow as one document. Custom
+ * variables, context and draft content never enter URLs or shared caches.
+ */
+export async function POST(request: NextRequest) {
+  const rateLimit = await exportRateLimiter.check(getTrustedClientIp(request));
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      { error: "Too many requests", message: "Please try again later." },
+      { status: 429, headers: { "Retry-After": String(rateLimit.retryAfterSeconds) } }
+    );
+  }
+
+  let input: unknown;
+  const reader = request.body?.getReader();
+  if (!reader) {
+    return NextResponse.json(
+      { error: "bad_request", message: "A prompt or workflow export request is required" },
+      { status: 400 }
+    );
+  }
+
+  try {
+    const decoder = new TextDecoder();
+    const chunks: string[] = [];
+    let bytes = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_EXPORT_BYTES) {
+        await reader.cancel();
+        return NextResponse.json(
+          { error: "payload_too_large", message: "Export request must be smaller than 256 KB" },
+          { status: 413 }
+        );
+      }
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+    chunks.push(decoder.decode());
+    input = JSON.parse(chunks.join(""));
+  } catch {
+    return NextResponse.json(
+      { error: "bad_request", message: "Request body must be valid JSON" },
+      { status: 400 }
+    );
+  } finally {
+    reader.releaseLock();
+  }
+
+  try {
+    const document = await compileExport(input);
+    return new NextResponse(document.content, {
+      headers: {
+        "Content-Type": document.contentType,
+        "Content-Disposition": `attachment; filename="${document.filename}"`,
+        "Cache-Control": "no-store",
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof ExportError)) throw error;
+    return NextResponse.json(
+      { error: error.code, message: error.message, ...error.details },
+      { status: error.status, headers: { "Cache-Control": "no-store" } }
+    );
+  }
 }

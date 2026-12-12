@@ -1,11 +1,15 @@
+import { createSignedToken, parseSignedToken } from "@/lib/user-id";
+
 /**
  * Referral Program Store
  *
  * Manages referral codes and tracking for user growth.
- * Uses in-memory storage pattern consistent with other stores.
+ *
+ * Referral codes use a deterministic deploy-stable format so they remain valid
+ * across serverless instances and future deployments when JFP_USER_ID_SECRET
+ * (or JFP_ANON_ID_SECRET) is kept stable and private. The referral repository
+ * uses these local records when no shared Redis backend is configured.
  */
-
-import { randomBytes } from "crypto";
 
 export type ReferralStatus = "pending" | "converted" | "rewarded";
 
@@ -47,11 +51,8 @@ interface ReferralStore {
 }
 
 const STORE_KEY = "__jfp_referral_store__";
-const CODE_LENGTH = 8;
-const MAX_CODE_ATTEMPTS = 10;
-const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // Uppercase + digits, no confusing chars
-const DIGIT_CHARS = "23456789"; // Keep fallback readable and avoid 0/1 ambiguity
-
+const REFERRAL_CODE_PREFIX = "u_";
+const MAX_USER_ID_LENGTH = 200;
 // Reward constants
 const REFERRER_REWARD_MONTHS = 1; // 1 month free Premium per successful referral
 const MAX_REWARD_MONTHS_PER_YEAR = 12;
@@ -77,39 +78,27 @@ function getStore(): ReferralStore {
   return globalStore[STORE_KEY];
 }
 
-/**
- * Generate a cryptographically secure referral code.
- * Uses randomBytes with rejection sampling for unbiased output.
- */
-function createReferralCode(): string {
-  const charSetLength = CODE_CHARS.length;
-  const maxUnbiasedValue = Math.floor(256 / charSetLength) * charSetLength;
-  let code = "";
-
-  while (code.length < CODE_LENGTH) {
-    const bytesNeeded = (CODE_LENGTH - code.length) * 2;
-    const bytes = randomBytes(bytesNeeded);
-    for (const byte of bytes) {
-      if (code.length >= CODE_LENGTH) break;
-      if (byte < maxUnbiasedValue) {
-        code += CODE_CHARS[byte % charSetLength];
-      }
-    }
-  }
-
-  return code;
+function isValidReferralUserId(userId: string): boolean {
+  if (!userId) return false;
+  if (userId.length > MAX_USER_ID_LENGTH) return false;
+  if (userId.trim() !== userId) return false;
+  return !userId.includes(".");
 }
 
-function createUnbiasedDigit(): string {
-  const charSetLength = DIGIT_CHARS.length;
-  const maxUnbiasedValue = Math.floor(256 / charSetLength) * charSetLength;
+function createReferralCodeToken(userId: string): string {
+  return `${REFERRAL_CODE_PREFIX}${createSignedToken(userId, "referral-code")}`;
+}
 
-  while (true) {
-    const byte = randomBytes(1)[0];
-    if (byte < maxUnbiasedValue) {
-      return DIGIT_CHARS[byte % charSetLength];
-    }
+function decodeReferralCodeToken(code: string): string | null {
+  if (code.startsWith(REFERRAL_CODE_PREFIX)) {
+    return parseSignedToken(
+      code.slice(REFERRAL_CODE_PREFIX.length),
+      "referral-code",
+      isValidReferralUserId
+    );
   }
+
+  return parseSignedToken(code, "referral-code", isValidReferralUserId);
 }
 
 /**
@@ -126,17 +115,7 @@ export function getOrCreateReferralCode(userId: string): ReferralCode {
     if (existingCode) return existingCode;
   }
 
-  // Generate unique code
-  let code = "";
-  let attempts = 0;
-  while (!code || store.codesByCode.has(code)) {
-    code = createReferralCode();
-    attempts += 1;
-    if (attempts > MAX_CODE_ATTEMPTS) {
-      // Replace the last character to escape repeated collisions.
-      code = `${createReferralCode().slice(0, CODE_LENGTH - 1)}${createUnbiasedDigit()}`;
-    }
-  }
+  const code = createReferralCodeToken(userId);
 
   const referralCode: ReferralCode = {
     id: crypto.randomUUID(),
@@ -157,10 +136,27 @@ export function getOrCreateReferralCode(userId: string): ReferralCode {
  */
 export function getReferralCodeByCode(code: string): ReferralCode | null {
   const store = getStore();
-  const normalizedCode = code.toUpperCase().trim();
-  const codeId = store.codesByCode.get(normalizedCode);
-  if (!codeId) return null;
-  return store.codes.get(codeId) ?? null;
+  const normalizedCode = code.trim();
+
+  const directCodeId =
+    store.codesByCode.get(normalizedCode) ??
+    store.codesByCode.get(normalizedCode.toUpperCase());
+
+  if (directCodeId) {
+    return store.codes.get(directCodeId) ?? null;
+  }
+
+  const userId = decodeReferralCodeToken(normalizedCode);
+  if (!userId) {
+    return null;
+  }
+
+  return {
+    id: `stateless:${userId}`,
+    userId,
+    code: normalizedCode,
+    createdAt: new Date(0).toISOString(),
+  };
 }
 
 /**
@@ -169,20 +165,25 @@ export function getReferralCodeByCode(code: string): ReferralCode | null {
 export function getReferralCodeByUserId(userId: string): ReferralCode | null {
   const store = getStore();
   const codeId = store.codesByUserId.get(userId);
-  if (!codeId) return null;
-  return store.codes.get(codeId) ?? null;
+  if (codeId) {
+    return store.codes.get(codeId) ?? null;
+  }
+
+  return {
+    id: `stateless:${userId}`,
+    userId,
+    code: createReferralCodeToken(userId),
+    createdAt: new Date(0).toISOString(),
+  };
 }
 
 /**
- * Apply a referral code when a new user signs up.
- * Returns the created referral or null if invalid.
+ * Validate a referral code and construct a pending claim for either backend.
  */
-export function applyReferralCode(input: {
+export function newReferral(input: {
   code: string;
   refereeId: string;
 }): Referral | { error: string } {
-  const store = getStore();
-
   // Get the referral code
   const referralCode = getReferralCodeByCode(input.code);
   if (!referralCode) {
@@ -194,13 +195,7 @@ export function applyReferralCode(input: {
     return { error: "You cannot use your own referral code." };
   }
 
-  // Check if user has already used a referral code
-  const existingReferral = store.referralsByReferee.get(input.refereeId);
-  if (existingReferral) {
-    return { error: "You have already used a referral code." };
-  }
-
-  const referral: Referral = {
+  return {
     id: crypto.randomUUID(),
     referrerId: referralCode.userId,
     refereeId: input.refereeId,
@@ -212,13 +207,22 @@ export function applyReferralCode(input: {
     rewardedAt: null,
     createdAt: new Date().toISOString(),
   };
+}
+
+export function applyReferralCode(input: { code: string; refereeId: string }): Referral | { error: string } {
+  const referral = newReferral(input);
+  if ("error" in referral) return referral;
+  const store = getStore();
+  if (store.referralsByReferee.has(input.refereeId)) {
+    return { error: "You have already used a referral code." };
+  }
 
   store.referrals.set(referral.id, referral);
   store.referralsByReferee.set(input.refereeId, referral.id);
 
-  const referrerReferrals = store.referralsByReferrer.get(referralCode.userId) ?? [];
+  const referrerReferrals = store.referralsByReferrer.get(referral.referrerId) ?? [];
   referrerReferrals.push(referral.id);
-  store.referralsByReferrer.set(referralCode.userId, referrerReferrals);
+  store.referralsByReferrer.set(referral.referrerId, referrerReferrals);
 
   return referral;
 }
@@ -304,10 +308,11 @@ export function getReferralStats(userId: string): ReferralStats {
   const rewardedReferrals = referrals.filter((r) => r.status === "rewarded").length;
 
   // Calculate rewards earned in the current calendar year
-  const currentYear = new Date().getFullYear();
-  const yearStart = new Date(currentYear, 0, 1).toISOString();
+  const currentYear = new Date().getUTCFullYear();
+  const yearStart = new Date(Date.UTC(currentYear, 0, 1)).toISOString();
+  const yearEnd = new Date(Date.UTC(currentYear + 1, 0, 1)).toISOString();
   const rewardsThisYear = referrals.filter(
-    (r) => r.status === "rewarded" && r.rewardedAt && r.rewardedAt >= yearStart
+    (r) => r.status === "rewarded" && r.rewardedAt && r.rewardedAt >= yearStart && r.rewardedAt < yearEnd
   ).length;
 
   return {
@@ -323,7 +328,7 @@ export function getReferralStats(userId: string): ReferralStats {
  * Generate the referral URL for a code.
  */
 export function getReferralUrl(code: string): string {
-  return `https://jeffreysprompts.com/r/${code}`;
+  return `https://jeffreysprompts.com/r/${encodeURIComponent(code)}`;
 }
 
 /**

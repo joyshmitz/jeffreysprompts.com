@@ -2,18 +2,23 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useLocale } from "next-intl";
 import { ArrowRight, Clock, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/components/ui/toast";
-import { getPrompt } from "@jeffreysprompts/core/prompts/registry";
+import { localizeHref } from "@/i18n/config";
+import { useRegistry } from "@/contexts/registry-context";
+import { resolveHistoryEntry } from "@/lib/history/resolve-entry";
 import { clearHistoryForUser, getOrCreateLocalUserId, listHistory } from "@/lib/history/client";
 import type { ViewHistoryEntry } from "@/lib/history/types";
 
 const LIMIT = 8;
 
 export function RecentlyViewedSidebar() {
+  const locale = useLocale();
+  const catalog = useRegistry();
   const { success, error } = useToast();
   const [items, setItems] = useState<ViewHistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -38,15 +43,20 @@ export function RecentlyViewedSidebar() {
 
     const handleUpdate = () => loadHistory();
     window.addEventListener("jfp:history-update", handleUpdate);
-    return () => window.removeEventListener("jfp:history-update", handleUpdate);
+    window.addEventListener("online", handleUpdate);
+    return () => {
+      window.removeEventListener("jfp:history-update", handleUpdate);
+      window.removeEventListener("online", handleUpdate);
+    };
   }, [loadHistory]);
 
   const handleClear = useCallback(async () => {
     setClearing(true);
     try {
-      await clearHistoryForUser();
+      const synced = await clearHistoryForUser();
       setItems([]);
-      success("History cleared", "Recently viewed items removed");
+      success(synced ? "History cleared" : "History cleared on this device",
+        synced ? "Recently viewed items removed" : "Server history will clear the next time you use history online.");
     } catch {
       error("Unable to clear history", "Please try again later");
     } finally {
@@ -54,39 +64,10 @@ export function RecentlyViewedSidebar() {
     }
   }, [success, error]);
 
-  const entries = useMemo(() => {
-    return items.slice(0, LIMIT).map((entry) => {
-      if (entry.resourceType === "prompt" && entry.resourceId) {
-        const prompt = getPrompt(entry.resourceId);
-        return {
-          ...entry,
-          title: prompt?.title ?? entry.resourceId,
-          category: prompt?.category ?? null,
-          href: prompt ? `/prompts/${prompt.id}` : null,
-          kindLabel: "Prompt",
-        };
-      }
-
-      if (entry.resourceType === "search") {
-        const query = entry.searchQuery ?? "";
-        return {
-          ...entry,
-          title: query ? `Search: ${query}` : "Search",
-          category: null,
-          href: query ? `/?q=${encodeURIComponent(query)}` : "/",
-          kindLabel: "Search",
-        };
-      }
-
-      return {
-        ...entry,
-        title: entry.resourceId ?? entry.resourceType,
-        category: null,
-        href: null,
-        kindLabel: entry.resourceType,
-      };
-    });
-  }, [items]);
+  const entries = useMemo(
+    () => items.slice(0, LIMIT).map((entry) => resolveHistoryEntry(entry, locale, catalog)),
+    [items, locale, catalog]
+  );
 
   return (
     <Card className="h-fit">
@@ -167,7 +148,7 @@ export function RecentlyViewedSidebar() {
         )}
 
         <Link
-          href="/history"
+          href={localizeHref(locale, "/history")}
           className="inline-flex items-center gap-1 text-xs text-violet-600 dark:text-violet-400 hover:text-violet-500"
         >
           View full history

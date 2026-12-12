@@ -12,18 +12,33 @@ const mockGetRoadmapByStatus = vi.fn();
 const mockGetRoadmapStats = vi.fn();
 const mockSubmitFeature = vi.fn();
 
+vi.mock("@/lib/roadmap/roadmap-repository", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/roadmap/roadmap-repository")>()),
+  roadmapRepository: {
+    all: async () => sampleFeatures,
+    submit: (...args: unknown[]) => mockSubmitFeature(...args),
+  },
+}));
+
 vi.mock("@/lib/roadmap/roadmap-store", () => ({
   getFeatures: (...args: unknown[]) => mockGetFeatures(...args),
   getRoadmapByStatus: (...args: unknown[]) => mockGetRoadmapByStatus(...args),
   getRoadmapStats: (...args: unknown[]) => mockGetRoadmapStats(...args),
-  submitFeature: (...args: unknown[]) => mockSubmitFeature(...args),
 }));
 
-vi.mock("@/lib/user-id", () => ({
+vi.mock("@/lib/user-id", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/user-id")>()),
   getOrCreateUserId: () => ({
     userId: "test-user-456",
     cookie: null,
   }),
+}));
+
+vi.mock("@/lib/rate-limit", () => ({
+  createRateLimiter: () => ({
+    check: vi.fn().mockResolvedValue({ allowed: true, remaining: 10, retryAfterSeconds: 0 }),
+  }),
+  getTrustedClientIp: vi.fn().mockReturnValue("127.0.0.1"),
 }));
 
 const sampleFeatures = [
@@ -121,7 +136,7 @@ describe("/api/roadmap GET", () => {
     expect(mockGetFeatures).toHaveBeenCalledWith(
       expect.objectContaining({
         status: ["planned", "in_progress"],
-      })
+      }), sampleFeatures
     );
   });
 
@@ -131,7 +146,7 @@ describe("/api/roadmap GET", () => {
     expect(mockGetFeatures).toHaveBeenCalledWith(
       expect.objectContaining({
         sortBy: "newest",
-      })
+      }), sampleFeatures
     );
   });
 
@@ -141,7 +156,7 @@ describe("/api/roadmap GET", () => {
     expect(mockGetFeatures).toHaveBeenCalledWith(
       expect.objectContaining({
         limit: 5,
-      })
+      }), sampleFeatures
     );
   });
 
@@ -151,7 +166,7 @@ describe("/api/roadmap GET", () => {
     expect(mockGetFeatures).toHaveBeenCalledWith(
       expect.objectContaining({
         limit: undefined,
-      })
+      }), sampleFeatures
     );
   });
 
@@ -263,6 +278,7 @@ describe("/api/roadmap POST", () => {
       title: "  Feature With Spaces  ",
       description: "  Description with leading and trailing spaces  ",
       useCase: "  Use case here  ",
+      userName: "  Anonymous   ",
     }));
 
     expect(mockSubmitFeature).toHaveBeenCalledWith(
@@ -270,6 +286,7 @@ describe("/api/roadmap POST", () => {
         title: "Feature With Spaces",
         description: "Description with leading and trailing spaces",
         useCase: "Use case here",
+        submittedByName: "Anonymous",
       })
     );
   });
@@ -285,5 +302,29 @@ describe("/api/roadmap POST", () => {
         submittedBy: "test-user-456",
       })
     );
+  });
+
+  it("returns 400 when useCase is not a string", async () => {
+    const res = await POST(makePostRequest({
+      title: "New Feature Request",
+      description: "This is a detailed description of the feature request that is long enough.",
+      useCase: { invalid: true },
+    }));
+    const data = await res.json();
+
+    expect(res.status).toBe(400);
+    expect(data.error).toBe("invalid_use_case");
+  });
+
+  it("returns 400 when userName is not a string", async () => {
+    const res = await POST(makePostRequest({
+      title: "New Feature Request",
+      description: "This is a detailed description of the feature request that is long enough.",
+      userName: { invalid: true },
+    }));
+    const data = await res.json();
+
+    expect(res.status).toBe(400);
+    expect(data.error).toBe("invalid_user_name");
   });
 });

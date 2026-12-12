@@ -1,19 +1,7 @@
+import { vi } from "vitest";
 import { describe, it, expect } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { MultiModelFeedback } from "./multi-model-feedback";
-
-vi.mock("framer-motion", () => ({
-  motion: {
-    div: ({ children, ...props }: React.PropsWithChildren<Record<string, unknown>>) => {
-      const { initial, animate, transition, whileInView, viewport, ...rest } = props;
-      return <div {...(rest as React.HTMLAttributes<HTMLDivElement>)}>{children}</div>;
-    },
-    a: ({ children, ...props }: React.PropsWithChildren<Record<string, unknown>>) => {
-      const { initial, animate, transition, whileInView, viewport, ...rest } = props;
-      return <a {...(rest as React.AnchorHTMLAttributes<HTMLAnchorElement>)}>{children}</a>;
-    },
-  },
-}));
 
 vi.mock("@/data/annotations", () => ({
   workflowPosts: [

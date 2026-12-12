@@ -11,30 +11,51 @@ import { atomicWriteFileSync, exitWithDeprecatedSkillCommand, isSafeSkillId, sho
 import Table from "cli-table3";
 import boxen from "boxen";
 import chalk from "chalk";
+import { z } from "zod";
 import { ApiClient, isAuthError } from "../lib/api-client";
 import { isLoggedIn, loadCredentials } from "../lib/credentials";
-import { getOfflinePromptById, normalizePromptCategory } from "../lib/offline";
-import { type Prompt } from "@jeffreysprompts/core/prompts";
 import { generatePromptMarkdown } from "@jeffreysprompts/core/export/markdown";
-import { loadRegistry } from "../lib/registry-loader";
+import { type Prompt } from "@jeffreysprompts/core/prompts";
+import { resolvePromptById } from "../lib/prompt-resolution";
+import { loadRegistry, type LoadedRegistry } from "../lib/registry-loader";
+import { normalizeSyncedPrompt, toOfflineLibraryPrompt } from "../lib/offline";
 
-export interface CollectionItem {
-  id: string;
-  name: string;
-  description?: string;
-  promptCount: number;
-  createdAt: string;
-  updatedAt: string;
-}
+const timestampSchema = z.string().refine((value) => Number.isFinite(Date.parse(value)));
+const collectionItemSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().nullish(),
+  promptCount: z.number().int().nonnegative(),
+  createdAt: timestampSchema,
+  updatedAt: timestampSchema,
+}).passthrough();
+const collectionPromptSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  description: z.string().nullish(),
+  category: z.string().nullish(),
+  content: z.string().nullish(),
+  metadata: z.record(z.string(), z.unknown()).nullish(),
+  version: z.union([z.string(), z.number()]).nullish(),
+}).passthrough();
+const collectionDetailSchema = collectionItemSchema.extend({
+  prompts: z.array(collectionPromptSchema),
+  items: z.array(z.object({
+    promptId: z.string().min(1),
+    prompt: collectionPromptSchema.nullable(),
+  }).passthrough()).optional(),
+});
+export const collectionsResponseSchema = z.object({ collections: z.array(collectionItemSchema) });
+const addItemsResponseSchema = z.object({
+  added: z.boolean(),
+  alreadyExists: z.boolean(),
+  collection: z.object({ id: z.string().min(1), name: z.string().min(1) }),
+  addedItems: z.array(z.object({ promptId: z.string() }).passthrough()).optional(),
+  promptIds: z.array(z.string()).optional(),
+});
 
-export interface CollectionDetail extends CollectionItem {
-  prompts: Array<{
-    id: string;
-    title: string;
-    description: string;
-    category: string;
-  }>;
-}
+export type CollectionItem = z.infer<typeof collectionItemSchema>;
+export type CollectionDetail = z.infer<typeof collectionDetailSchema>;
 
 interface CollectionsListOptions {
   json?: boolean;
@@ -59,6 +80,13 @@ interface CollectionExportOptions {
   stdout?: boolean;
 }
 
+interface CollectionExportResult {
+  id: string;
+  file?: string;
+  source?: string;
+  content?: string;
+}
+
 function writeJson(payload: Record<string, unknown>): void {
   console.log(JSON.stringify(payload));
 }
@@ -71,76 +99,36 @@ function writeJsonError(
   writeJson({ error: true, code, message, ...extra });
 }
 
-interface PromptPayload {
-  id: string;
-  title?: string;
-  description?: string;
-  content?: string;
-  category?: string;
-  tags?: string[];
-  author?: string;
-  version?: string;
-  created?: string;
-  created_at?: string;
-  saved_at?: string;
-  updated_at?: string;
-  whenToUse?: string[];
-  when_to_use?: string[];
-  tips?: string[];
-  examples?: string[];
+function invalidResponse(options: { json?: boolean }, message: string): never {
+  if (shouldOutputJson(options)) writeJsonError("invalid_response", message);
+  else console.error(chalk.red(message));
+  process.exit(1);
 }
 
-function extractPromptPayload(payload: unknown): PromptPayload | null {
-  if (!payload || typeof payload !== "object") return null;
-  const data = payload as Record<string, unknown>;
-  if (typeof data.prompt === "object" && data.prompt !== null) {
-    return data.prompt as PromptPayload;
+export function parseCollectionDetail(data: unknown): CollectionDetail {
+  const parsed = collectionDetailSchema.safeParse(data);
+  if (!parsed.success) {
+    throw new Error("The collection response is missing valid collection or prompt data.");
   }
-  if (typeof data.id === "string") {
-    return data as unknown as PromptPayload;
+  if (parsed.data.items?.some((item) => item.prompt && item.prompt.id !== item.promptId)) {
+    throw new Error("A collection prompt does not match its item ID.");
   }
-  return null;
+  if (parsed.data.items && (parsed.data.items.length !== parsed.data.prompts.length
+    || parsed.data.items.some((item, index) => item.promptId !== parsed.data.prompts[index]?.id))) {
+    throw new Error("The collection prompt list does not match its ordered items.");
+  }
+  if (new Set(parsed.data.prompts.map((prompt) => prompt.id)).size !== parsed.data.prompts.length) {
+    throw new Error("The collection contains duplicate prompt IDs.");
+  }
+  return parsed.data;
 }
 
-function buildPromptForExport(payload: PromptPayload): Prompt | null {
-  if (!payload.content || typeof payload.content !== "string") return null;
-  const created =
-    payload.created ||
-    payload.created_at ||
-    payload.saved_at ||
-    payload.updated_at ||
-    new Date().toISOString();
-
-  return {
-    id: payload.id,
-    title: payload.title ?? payload.id,
-    description: payload.description ?? "",
-    content: payload.content,
-    category: normalizePromptCategory(payload.category),
-    tags: Array.isArray(payload.tags) ? payload.tags : [],
-    author: payload.author ?? "",
-    version: payload.version ?? "1.0.0",
-    created,
-    whenToUse: payload.whenToUse ?? payload.when_to_use,
-    tips: payload.tips,
-    examples: payload.examples,
-  };
-}
-
-function buildPromptFromOffline(id: string): Prompt | null {
-  const offlinePrompt = getOfflinePromptById(id);
-  if (!offlinePrompt) return null;
-  return {
-    id: offlinePrompt.id,
-    title: offlinePrompt.title ?? offlinePrompt.id,
-    description: offlinePrompt.description ?? "",
-    content: offlinePrompt.content,
-    category: normalizePromptCategory(offlinePrompt.category),
-    tags: offlinePrompt.tags ?? [],
-    author: "",
-    version: "1.0.0",
-    created: offlinePrompt.saved_at,
-  };
+function readCollectionDetail(data: unknown, options: { json?: boolean }): CollectionDetail {
+  try {
+    return parseCollectionDetail(data);
+  } catch (error) {
+    invalidResponse(options, (error as Error).message);
+  }
 }
 
 /**
@@ -176,21 +164,27 @@ async function requirePremium(
   options: { json?: boolean },
   env = process.env
 ): Promise<boolean> {
-  const creds = await loadCredentials(env);
-
-  if (creds?.tier !== "premium") {
-    if (shouldOutputJson(options)) {
-      writeJsonError("premium_required", "Collections require a premium subscription", {
-        hint: "Visit https://pro.jeffreysprompts.com/pricing to upgrade",
-      });
-    } else {
-      console.log(chalk.yellow("Collections require a premium subscription"));
-      console.log(chalk.dim("Visit https://pro.jeffreysprompts.com/pricing to upgrade"));
-    }
-    process.exit(1);
+  if (env.JFP_TOKEN) {
+    return true;
   }
 
-  return true;
+  const creds = await loadCredentials(env);
+
+  if (creds?.tier === "premium") {
+    return true;
+  }
+
+  if (shouldOutputJson(options)) {
+    writeJsonError("premium_required", "Collections require a premium subscription", {
+      hint: "Visit https://pro.jeffreysprompts.com/pricing to upgrade",
+    });
+  } else {
+    console.log(chalk.yellow("Collections require a premium subscription"));
+    console.log(chalk.dim("Visit https://pro.jeffreysprompts.com/pricing to upgrade"));
+  }
+  process.exit(1);
+
+  return false;
 }
 
 /**
@@ -206,67 +200,67 @@ function isPremiumError(response: { status: number; error?: string }): boolean {
 async function resolvePromptForExport(
   promptId: string,
   options: CollectionExportOptions,
-  env = process.env
+  env = process.env,
+  registry?: LoadedRegistry
 ): Promise<{ prompt?: Prompt; source?: string; error?: string }> {
-  // Try local dynamic registry first
-  const registry = await loadRegistry();
-  const localPrompt = registry.prompts.find((p) => p.id === promptId);
+  const resolved = await resolvePromptById(promptId, { env, registry });
 
-  if (localPrompt) {
-    return { prompt: localPrompt, source: "local" };
+  if (resolved.prompt) {
+    return { prompt: resolved.prompt, source: resolved.source };
   }
 
-  const offlinePrompt = buildPromptFromOffline(promptId);
-  if (offlinePrompt) {
-    return { prompt: offlinePrompt, source: "offline" };
-  }
-
-  const apiClient = new ApiClient({ env });
-  const response = await apiClient.get<unknown>(
-    `/cli/prompts/${encodeURIComponent(promptId)}`
-  );
-
-  if (!response.ok) {
-    if (isAuthError(response)) {
-      if (shouldOutputJson(options)) {
-        writeJsonError(
-          "auth_expired",
-          "Session expired. Please run 'jfp login' again."
-        );
-      } else {
-        console.log(chalk.yellow("Session expired. Please run 'jfp login' again."));
-      }
-      process.exit(1);
+  if (resolved.error === "auth_expired") {
+    if (shouldOutputJson(options)) {
+      writeJsonError(
+        "auth_expired",
+        "Session expired. Please run 'jfp login' again."
+      );
+    } else {
+      console.log(chalk.yellow("Session expired. Please run 'jfp login' again."));
     }
+    process.exit(1);
+  }
 
-    if (isPremiumError(response)) {
-      if (shouldOutputJson(options)) {
-        writeJsonError(
-          "premium_required",
-          "Exporting collections requires a premium subscription"
-        );
-      } else {
-        console.log(
-          chalk.yellow("Exporting collections requires a premium subscription")
-        );
-      }
-      process.exit(1);
+  if (resolved.error === "premium_required") {
+    if (shouldOutputJson(options)) {
+      writeJsonError(
+        "premium_required",
+        "Exporting collections requires a premium subscription"
+      );
+    } else {
+      console.log(
+        chalk.yellow("Exporting collections requires a premium subscription")
+      );
     }
-
-    return { error: response.error || "Failed to load prompt content" };
+    process.exit(1);
   }
 
-  const payload = extractPromptPayload(response.data);
-  if (!payload) {
-    return { error: "Invalid prompt response" };
-  }
+  return { error: resolved.message || "Failed to load prompt content" };
+}
 
-  const prompt = buildPromptForExport(payload);
-  if (!prompt) {
-    return { error: "Prompt content missing" };
+async function resolveCollectionPrompt(
+  prompt: CollectionDetail["prompts"][number],
+  collection: CollectionDetail,
+  options: CollectionExportOptions,
+  env: NodeJS.ProcessEnv,
+  registry: LoadedRegistry
+): Promise<{ prompt?: Prompt; source?: string; error?: string }> {
+  // Collection details already hydrate cloud prompts, including personal prompts
+  // not synced to this device. Use that content before a stale local copy or a
+  // redundant individual prompt request. Registry references are null.
+  const item = collection.items?.find((entry) => entry.promptId === prompt.id);
+  const detail = { ...item?.prompt, ...prompt };
+  if (typeof detail.content === "string") {
+    const normalized = normalizeSyncedPrompt({
+      ...detail.metadata,
+      ...detail,
+      version: typeof detail.version === "number" ? String(detail.version) : detail.version,
+      saved_at: new Date().toISOString(),
+    });
+    if (!normalized) return { error: `Collection prompt ${prompt.id} has invalid content or metadata.` };
+    return { prompt: toOfflineLibraryPrompt(normalized), source: "api" };
   }
-
-  return { prompt, source: "api" };
+  return resolvePromptForExport(prompt.id, options, env, registry);
 }
 
 /**
@@ -280,7 +274,7 @@ export async function collectionsCommand(
   await requirePremium(options, env);
 
   const apiClient = new ApiClient({ env });
-  const response = await apiClient.get<CollectionItem[]>("/cli/collections");
+  const response = await apiClient.get<unknown>("/cli/collections");
 
   if (!response.ok) {
     if (isAuthError(response)) {
@@ -317,7 +311,11 @@ export async function collectionsCommand(
     process.exit(1);
   }
 
-  const collections = response.data || [];
+  const parsed = collectionsResponseSchema.safeParse(response.data);
+  if (!parsed.success) {
+    invalidResponse(options, "The collections response is missing a valid collections list.");
+  }
+  const { collections } = parsed.data;
 
   if (shouldOutputJson(options)) {
     writeJson({ collections, count: collections.length });
@@ -417,7 +415,7 @@ export async function collectionShowCommand(
     process.exit(1);
   }
 
-  const collection = response.data!;
+  const collection = readCollectionDetail(response.data, options);
 
   if (shouldOutputJson(options)) {
     const { prompts, ...meta } = collection;
@@ -449,10 +447,10 @@ export async function collectionShowCommand(
 
     for (const prompt of collection.prompts) {
       content += "  " + chalk.cyan("•") + " " + chalk.bold(prompt.title) + "\n";
-      content += "    " + chalk.dim(prompt.description) + "\n";
+      content += "    " + chalk.dim(prompt.description ?? "") + "\n";
       content +=
         "    " +
-        chalk.dim("ID: " + prompt.id + " | Category: " + prompt.category) +
+        chalk.dim("ID: " + prompt.id + " | Category: " + (prompt.category ?? "workflow")) +
         "\n\n";
     }
   } else {
@@ -496,9 +494,9 @@ export async function collectionCreateCommand(
   }
 
   const apiClient = new ApiClient({ env });
-  const response = await apiClient.post<
-    CollectionItem | { collection: CollectionItem }
-  >("/cli/collections", { name: trimmedName, description: options.description });
+  const response = await apiClient.post<unknown>("/cli/collections", {
+    name: trimmedName, description: options.description,
+  });
 
   if (!response.ok) {
     if (response.status === 409) {
@@ -549,9 +547,11 @@ export async function collectionCreateCommand(
     process.exit(1);
   }
 
-  const data = response.data as CollectionItem | { collection: CollectionItem };
-  const collection =
-    (data as { collection?: CollectionItem }).collection ?? (data as CollectionItem);
+  const parsed = collectionItemSchema.safeParse(response.data);
+  if (!parsed.success) {
+    invalidResponse(options, "The server did not return a valid created collection.");
+  }
+  const collection = parsed.data;
 
   if (shouldOutputJson(options)) {
     writeJson({
@@ -591,6 +591,7 @@ export async function exportCollectionCommand(
 ): Promise<void> {
   await requireAuth(options, env);
   await requirePremium(options, env);
+  const jsonOutput = shouldOutputJson(options);
 
   const apiClient = new ApiClient({ env });
   const response = await apiClient.get<CollectionDetail>(
@@ -631,8 +632,8 @@ export async function exportCollectionCommand(
     process.exit(1);
   }
 
-  const collection = response.data!;
-  const promptIds = collection.prompts?.map((prompt) => prompt.id) ?? [];
+  const collection = readCollectionDetail(response.data, options);
+  const promptIds = collection.prompts.map((prompt) => prompt.id);
 
   if (promptIds.length === 0) {
     if (shouldOutputJson(options)) {
@@ -655,11 +656,13 @@ export async function exportCollectionCommand(
     );
   }
 
-  const exported: Array<{ id: string; file?: string; source?: string }> = [];
+  const exported: CollectionExportResult[] = [];
   const failed: Array<{ id: string; error: string }> = [];
+  const registry = await loadRegistry(env);
 
-  for (const promptId of promptIds) {
-    const resolved = await resolvePromptForExport(promptId, options, env);
+  for (const [index, prompt] of collection.prompts.entries()) {
+    const promptId = prompt.id;
+    const resolved = await resolveCollectionPrompt(prompt, collection, options, env, registry);
     if (!resolved.prompt) {
       failed.push({
         id: promptId,
@@ -671,11 +674,19 @@ export async function exportCollectionCommand(
     const content = generatePromptMarkdown(resolved.prompt);
 
     if (options.stdout) {
-      console.log(content);
-      if (promptIds.length > 1) {
-        console.log("\n---\n");
+      if (jsonOutput) {
+        exported.push({
+          id: resolved.prompt.id,
+          source: resolved.source,
+          content,
+        });
+      } else {
+        console.log(content);
+        if (index < promptIds.length - 1) {
+          console.log("\n---\n");
+        }
+        exported.push({ id: resolved.prompt.id, source: resolved.source });
       }
-      exported.push({ id: resolved.prompt.id, source: resolved.source });
       continue;
     }
 
@@ -699,13 +710,13 @@ export async function exportCollectionCommand(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       failed.push({ id: resolved.prompt.id, error: message });
-      if (!shouldOutputJson(options)) {
+      if (!jsonOutput) {
         console.error(chalk.red(`Failed to write ${filename}: ${message}`));
       }
     }
   }
 
-  if (shouldOutputJson(options)) {
+  if (jsonOutput) {
     console.log(
       JSON.stringify(
         {
@@ -724,18 +735,28 @@ export async function exportCollectionCommand(
     return;
   }
 
-  if (!options.stdout) {
-    if (exported.length > 0) {
-      console.log(
-        chalk.green(
-          `Exported ${exported.length} prompt(s) from "${collection.name}".`
+  if (exported.length > 0 && !options.stdout) {
+    console.log(
+      chalk.green(
+        `Exported ${exported.length} prompt(s) from "${collection.name}".`
+      )
+    );
+  }
+
+  if (failed.length > 0) {
+    if (options.stdout) {
+      console.error(
+        chalk.red(
+          `Failed to export ${failed.length} prompt(s) from "${collection.name}".`
         )
       );
-    }
-    if (failed.length > 0) {
+      for (const item of failed) {
+        console.error(chalk.dim(`- ${item.id}: ${item.error}`));
+      }
+    } else {
       console.log(chalk.red(`Failed to export ${failed.length} prompt(s).`));
-      process.exit(1);
     }
+    process.exit(1);
   }
 }
 
@@ -748,51 +769,29 @@ async function addToCollection(
   options: CollectionShowOptions,
   env = process.env
 ): Promise<void> {
-  // Try to resolve prompt details from local registry (may not include premium prompts)
-  const registry = await loadRegistry();
-  const prompt = registry.prompts.find((p) => p.id === promptId);
+  const prompt = (await resolvePromptById(promptId, { env })).prompt;
   const promptTitle = prompt?.title ?? promptId;
 
   const apiClient = new ApiClient({ env });
-  const response = await apiClient.post<{
-    success: boolean;
-    collection: string;
-    promptId: string;
-  }>(`/cli/collections/${encodeURIComponent(collectionName)}/prompts`, {
+  const response = await apiClient.post<unknown>(`/cli/collections/${encodeURIComponent(collectionName)}/items`, {
     promptId,
   });
 
   if (!response.ok) {
     if (response.status === 404) {
+      const message = response.error || `Collection not found: ${collectionName}`;
+      const missingCollection = !response.error || response.error === "Collection not found";
       if (shouldOutputJson(options)) {
-        writeJsonError("not_found", `Collection not found: ${collectionName}`, {
-          hint: "The collection will be created if it doesn't exist",
+        writeJsonError("not_found", message, {
+          hint: missingCollection ? `Create it first with: jfp collections create "${collectionName}"` : undefined,
         });
       } else {
-        console.log(chalk.red(`Collection not found: ${collectionName}`));
+        console.log(chalk.red(message));
+        if (missingCollection) {
+          console.log(chalk.dim(`Create it first with: jfp collections create "${collectionName}"`));
+        }
       }
       process.exit(1);
-    }
-
-    if (response.status === 409) {
-      // Already in collection
-      if (shouldOutputJson(options)) {
-        writeJson({
-          added: false,
-          already_exists: true,
-          collection: collectionName,
-          prompt_id: promptId,
-          prompt_title: prompt?.title ?? null,
-          message: `Prompt "${promptTitle}" is already in collection "${collectionName}"`,
-        });
-      } else {
-        console.log(
-          chalk.yellow(
-            `Prompt "${promptTitle}" is already in collection "${collectionName}"`
-          )
-        );
-      }
-      return;
     }
 
     if (isAuthError(response)) {
@@ -834,17 +833,28 @@ async function addToCollection(
     process.exit(1);
   }
 
+  const parsed = addItemsResponseSchema.safeParse(response.data);
+  if (!parsed.success || parsed.data.added === parsed.data.alreadyExists
+    || (parsed.data.collection.id !== collectionName && parsed.data.collection.name !== collectionName)
+    || (parsed.data.added && !parsed.data.addedItems?.some((item) => item.promptId === promptId))
+    || (!parsed.data.added && !parsed.data.promptIds?.includes(promptId) && parsed.data.addedItems?.length !== 0)) {
+    invalidResponse(options, "The server did not confirm adding the requested prompt to this collection.");
+  }
+  const { added, alreadyExists } = parsed.data;
+  const message = added
+    ? `Added "${promptTitle}" to collection "${collectionName}"`
+    : `Prompt "${promptTitle}" is already in collection "${collectionName}"`;
+
   if (shouldOutputJson(options)) {
     writeJson({
-      added: true,
+      added,
+      already_exists: alreadyExists,
       collection: collectionName,
       prompt_id: promptId,
       prompt_title: prompt?.title ?? null,
-      message: `Added "${promptTitle}" to collection "${collectionName}"`,
+      message,
     });
   } else {
-    console.log(
-      chalk.green(`Added "${promptTitle}" to collection "${collectionName}"`)
-    );
+    console.log(added ? chalk.green(message) : chalk.yellow(message));
   }
 }

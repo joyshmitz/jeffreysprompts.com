@@ -14,7 +14,7 @@
     "resolveJsonModule": true,
     "allowSyntheticDefaultImports": true,
     "lib": ["ES2022"],
-    "types": ["bun-types"],
+    "types": ["@types/bun"],
     "paths": {
       "@jeffreysprompts/core": ["./packages/core/src"],
       "@jeffreysprompts/core/*": ["./packages/core/src/*"],
@@ -31,9 +31,5 @@
     "jfp.test.ts",
     "scripts/**/*.ts"
   ],
-  "exclude": [
-    "node_modules",
-    "dist",
-    "apps/web/.next"
-  ]
+  "exclude": ["node_modules", "dist", "apps/web/.next"]
 }

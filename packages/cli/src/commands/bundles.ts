@@ -1,24 +1,78 @@
-import { getBundlePrompts } from "@jeffreysprompts/core/prompts/bundles";
 import Table from "cli-table3";
 import boxen from "boxen";
 import chalk from "chalk";
-import { shouldOutputJson } from "../lib/utils";
+import { shouldOutputJson, writeJsonStdout } from "../lib/utils";
 import { loadRegistry } from "../lib/registry-loader";
 
-interface BundlesListOptions {
+import type { Bundle } from "@jeffreysprompts/core/prompts/bundles";
+import type { Prompt } from "@jeffreysprompts/core/prompts/types";
+import { z } from "zod";
+
+interface BundleOptions {
   json?: boolean;
 }
 
-interface BundleShowOptions {
-  json?: boolean;
+const BundleMetadata = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  description: z.string(),
+  version: z.string(),
+  updatedAt: z.string(),
+  author: z.string(),
+  promptIds: z.array(z.string().min(1)),
+  workflow: z.string().optional(),
+  whenToUse: z.array(z.string()).optional(),
+  featured: z.boolean().optional(),
+});
+
+export class BundleResolutionError extends Error {
+  constructor(
+    readonly code: "invalid_bundle" | "incomplete_bundle",
+    message: string,
+    readonly missing?: string[],
+  ) {
+    super(message);
+  }
+}
+
+/** Resolve every member against the same snapshot, in the published order. */
+export function resolveBundleMembers(bundle: Bundle, byId: ReadonlyMap<string, Prompt>): Prompt[] {
+  if (!BundleMetadata.safeParse(bundle).success) {
+    throw new BundleResolutionError("invalid_bundle", `Bundle has invalid metadata: ${bundle.id}`);
+  }
+  if (!bundle.promptIds.length) {
+    throw new BundleResolutionError("incomplete_bundle", `Bundle has no members: ${bundle.id}`);
+  }
+  const members: Prompt[] = [];
+  const missing = new Set<string>();
+  for (const id of bundle.promptIds) {
+    const prompt = byId.get(id);
+    if (prompt) members.push(prompt);
+    else missing.add(id);
+  }
+  if (missing.size) {
+    const ids = [...missing];
+    throw new BundleResolutionError("incomplete_bundle", `Bundle contains unavailable prompts: ${ids.join(", ")}`, ids);
+  }
+  return members;
+}
+
+async function fail(error: BundleResolutionError, options: BundleOptions): Promise<never> {
+  if (shouldOutputJson(options)) await writeJsonStdout({ error: error.code, message: error.message, missing: error.missing });
+  else console.error(chalk.red(error.message));
+  process.exit(1);
 }
 
 /**
  * List all available bundles
  */
-export async function bundlesCommand(options: BundlesListOptions) {
+export async function bundlesCommand(options: BundleOptions) {
   const registry = await loadRegistry();
-  const bundles = registry.bundles;
+  const parsed = z.array(BundleMetadata).safeParse(registry.bundles);
+  if (!parsed.success) {
+    return fail(new BundleResolutionError("invalid_bundle", "The registry contains invalid bundle metadata."), options);
+  }
+  const bundles = parsed.data;
 
   if (shouldOutputJson(options)) {
     const output = bundles.map((bundle) => ({
@@ -30,7 +84,7 @@ export async function bundlesCommand(options: BundlesListOptions) {
       featured: bundle.featured || false,
       author: bundle.author,
     }));
-    console.log(JSON.stringify(output, null, 2));
+    await writeJsonStdout(output, true);
     return;
   }
 
@@ -55,35 +109,33 @@ export async function bundlesCommand(options: BundlesListOptions) {
 /**
  * Show detailed information about a bundle
  */
-export async function bundleShowCommand(id: string, options: BundleShowOptions) {
+export async function bundleShowCommand(id: string, options: BundleOptions) {
   const registry = await loadRegistry();
-  const bundle = registry.bundles.find((b) => b.id === id);
+  const bundle = registry.bundles.find((b) => b?.id === id);
 
   if (!bundle) {
     if (shouldOutputJson(options)) {
-      console.log(JSON.stringify({ error: "not_found", message: `Bundle not found: ${id}` }));
+      await writeJsonStdout({ error: "not_found", message: `Bundle not found: ${id}` });
     } else {
       console.error(chalk.red("Bundle not found: " + id));
       console.log(chalk.dim("\nAvailable bundles:"));
       for (const b of registry.bundles) {
-        console.log(chalk.dim("  - " + b.id));
+        if (b?.id) console.log(chalk.dim("  - " + b.id));
       }
     }
     process.exit(1);
   }
 
-  // We need to resolve prompt objects from IDs
-  // Since getBundlePrompts relies on the global 'getPrompt', we must map manually or inject dependencies
-  // But getBundlePrompts imports 'getPrompt' which uses static registry.
-  // We must implement lookup against our dynamic registry.prompts list.
-  
-  const promptsMap = new Map(registry.prompts.map(p => [p.id, p]));
-  const prompts = bundle.promptIds
-    .map(id => promptsMap.get(id))
-    .filter((p): p is NonNullable<typeof p> => p !== undefined);
+  let prompts: Prompt[];
+  try {
+    prompts = resolveBundleMembers(bundle, new Map(registry.prompts.map((prompt) => [prompt.id, prompt])));
+  } catch (error) {
+    if (error instanceof BundleResolutionError) return fail(error, options);
+    throw error;
+  }
 
   if (shouldOutputJson(options)) {
-    console.log(JSON.stringify({
+    await writeJsonStdout({
       ...bundle,
       prompts: prompts.map((p) => ({
         id: p.id,
@@ -91,7 +143,7 @@ export async function bundleShowCommand(id: string, options: BundleShowOptions) 
         description: p.description,
         category: p.category,
       })),
-    }, null, 2));
+    }, true);
     return;
   }
 
@@ -138,5 +190,5 @@ export async function bundleShowCommand(id: string, options: BundleShowOptions) 
     })
   );
 
-  console.log(chalk.dim("\nExport prompts with: jfp export <prompt-id>"));
+  console.log(chalk.dim(`\nExport this collection: jfp export --bundle ${bundle.id}`));
 }

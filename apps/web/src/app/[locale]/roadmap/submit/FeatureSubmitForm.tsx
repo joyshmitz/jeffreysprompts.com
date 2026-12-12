@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,6 +8,9 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Card } from "@/components/ui/card";
 import { Loader2, CheckCircle2 } from "lucide-react";
+import { localizeHref } from "@/i18n/config";
+import { communityMutationError, ModerationRestrictionError } from "@/lib/moderation/moderation-client";
+import { RestrictionDetailsLink } from "@/components/moderation/RestrictionDetailsLink";
 
 interface FormState {
   title: string;
@@ -15,7 +18,11 @@ interface FormState {
   useCase: string;
 }
 
-export function FeatureSubmitForm() {
+interface FeatureSubmitFormProps {
+  locale: string;
+}
+
+export function FeatureSubmitForm({ locale }: FeatureSubmitFormProps) {
   const router = useRouter();
   const [form, setForm] = useState<FormState>({
     title: "",
@@ -25,9 +32,19 @@ export function FeatureSubmitForm() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [moderationRestricted, setModerationRestricted] = useState(false);
   // Ref-based guard to prevent double submission on fast double-click
   // (React state updates are async, so button can be clicked twice before disabled)
   const isSubmittingRef = useRef(false);
+  const redirectTimeoutRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (redirectTimeoutRef.current !== null) {
+        window.clearTimeout(redirectTimeoutRef.current);
+      }
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -37,6 +54,7 @@ export function FeatureSubmitForm() {
     isSubmittingRef.current = true;
 
     setError(null);
+    setModerationRestricted(false);
     setIsSubmitting(true);
 
     try {
@@ -54,17 +72,18 @@ export function FeatureSubmitForm() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.message || "Failed to submit feature request");
+        throw communityMutationError(response.status, data, "Failed to submit feature request");
       }
 
       setIsSuccess(true);
 
       // Redirect to the new feature page after a short delay
-      setTimeout(() => {
-        router.push(`/roadmap/${data.feature.id}`);
+      redirectTimeoutRef.current = window.setTimeout(() => {
+        router.push(localizeHref(locale, `/roadmap/${data.feature.id}`));
       }, 1500);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong");
+      setModerationRestricted(err instanceof ModerationRestrictionError);
       isSubmittingRef.current = false;
     } finally {
       setIsSubmitting(false);
@@ -74,6 +93,7 @@ export function FeatureSubmitForm() {
   const updateField = (field: keyof FormState, value: string) => {
     setForm((prev) => ({ ...prev, [field]: value }));
     setError(null);
+    setModerationRestricted(false);
   };
 
   if (isSuccess) {
@@ -148,8 +168,9 @@ export function FeatureSubmitForm() {
 
         {/* Error */}
         {error && (
-          <div className="p-3 rounded-lg bg-destructive/10 border border-destructive/30 text-destructive text-sm">
-            {error}
+          <div role="alert" className="space-y-2 p-3 rounded-lg bg-destructive/10 border border-destructive/30 text-destructive text-sm">
+            <p>{error}</p>
+            {moderationRestricted && <RestrictionDetailsLink />}
           </div>
         )}
 
@@ -158,7 +179,7 @@ export function FeatureSubmitForm() {
           <Button
             type="button"
             variant="outline"
-            onClick={() => router.back()}
+            onClick={() => router.push(localizeHref(locale, "/roadmap"))}
             disabled={isSubmitting}
           >
             Cancel

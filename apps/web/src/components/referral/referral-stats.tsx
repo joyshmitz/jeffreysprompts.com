@@ -1,14 +1,9 @@
 "use client";
 
 import * as React from "react";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
+import { ClientDate } from "@/components/ClientDate";
 import { Users, Clock, CheckCircle, Trophy, Gift } from "lucide-react";
 
 interface ReferralStatsProps {
@@ -53,7 +48,7 @@ export function ReferralStats({ className }: ReferralStatsProps) {
     async function fetchStats() {
       try {
         const response = await fetch("/api/referral/stats?includeReferrals=true", { signal: controller.signal });
-        const result = await response.json();
+        const result = await response.json().catch(() => ({}));
         if (!mounted) return;
         if (result.success) {
           setData(result.data);
@@ -218,7 +213,7 @@ export function ReferralStats({ className }: ReferralStatsProps) {
                         Referral #{referral.id.slice(0, 8)}
                       </p>
                       <p className="text-xs text-muted-foreground">
-                        {new Date(referral.createdAt).toLocaleDateString()}
+                        <ClientDate date={referral.createdAt} format="date" />
                       </p>
                     </div>
                   </div>

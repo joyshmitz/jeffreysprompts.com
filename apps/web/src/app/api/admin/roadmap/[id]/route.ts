@@ -1,10 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { checkAdminPermission } from "@/lib/admin/permissions";
-import {
-  getFeature,
-  updateFeatureStatus,
-  type FeatureStatus,
-} from "@/lib/roadmap/roadmap-store";
+import { roadmapRepository, RoadmapUnavailableError } from "@/lib/roadmap/roadmap-repository";
+import { withRoadmapStorage } from "@/lib/roadmap/route-helpers";
+import type { FeatureStatus } from "@/lib/roadmap/roadmap-store";
 
 const VALID_STATUSES: FeatureStatus[] = [
   "under_review",
@@ -15,6 +13,12 @@ const VALID_STATUSES: FeatureStatus[] = [
 ];
 const ADMIN_HEADERS = { "Cache-Control": "no-store" };
 
+function adminJson(body: unknown, init?: ResponseInit) {
+  const response = NextResponse.json(body, init);
+  response.headers.set("Cache-Control", ADMIN_HEADERS["Cache-Control"]);
+  return response;
+}
+
 function isValidStatus(value: unknown): value is FeatureStatus {
   return typeof value === "string" && VALID_STATUSES.includes(value as FeatureStatus);
 }
@@ -24,32 +28,32 @@ function isValidStatus(value: unknown): value is FeatureStatus {
  *
  * Get a single feature request for admin view.
  */
-export async function GET(
+export const GET = withRoadmapStorage(async function GET(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   const auth = checkAdminPermission(request, "content.view_reported");
   if (!auth.ok) {
     const status = auth.reason === "unauthorized" ? 401 : 403;
-    return NextResponse.json({ error: auth.reason ?? "forbidden" }, { status });
+    return adminJson({ error: auth.reason ?? "forbidden" }, { status });
   }
 
   const { id } = await context.params;
-  const feature = getFeature(id);
+  const feature = await roadmapRepository.get(id);
 
   if (!feature) {
-    return NextResponse.json(
+    return adminJson(
       { error: "not_found", message: "Feature not found" },
       { status: 404 }
     );
   }
 
-  return NextResponse.json({
+  return adminJson({
     success: true,
     feature,
     adminRole: auth.role,
-  }, { headers: ADMIN_HEADERS });
-}
+  });
+});
 
 /**
  * PATCH /api/admin/roadmap/[id]
@@ -61,14 +65,14 @@ export async function GET(
  * - statusNote: string (optional)
  * - plannedQuarter: string (optional)
  */
-export async function PATCH(
+export const PATCH = withRoadmapStorage(async function PATCH(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   const auth = checkAdminPermission(request, "content.moderate");
   if (!auth.ok) {
     const status = auth.reason === "unauthorized" ? 401 : 403;
-    return NextResponse.json({ error: auth.reason ?? "forbidden" }, { status });
+    return adminJson({ error: auth.reason ?? "forbidden" }, { status });
   }
 
   const { id } = await context.params;
@@ -78,14 +82,14 @@ export async function PATCH(
     const { status, statusNote, plannedQuarter } = body;
 
     if (!status) {
-      return NextResponse.json(
+      return adminJson(
         { error: "missing_status", message: "Status is required" },
         { status: 400 }
       );
     }
 
     if (!isValidStatus(status)) {
-      return NextResponse.json(
+      return adminJson(
         {
           error: "invalid_status",
           message: `Invalid status: ${status}. Valid statuses are: ${VALID_STATUSES.join(", ")}`,
@@ -94,27 +98,32 @@ export async function PATCH(
       );
     }
 
-    const feature = updateFeatureStatus(id, status, {
+    if ((statusNote != null && (typeof statusNote !== "string" || statusNote.length > 2000)) ||
+        (plannedQuarter != null && (typeof plannedQuarter !== "string" || plannedQuarter.length > 80))) {
+      return adminJson({ error: "invalid_details", message: "Invalid status note or planned quarter" }, { status: 400 });
+    }
+    const feature = await roadmapRepository.status(id, status, {
       statusNote: statusNote ?? undefined,
       plannedQuarter: plannedQuarter ?? undefined,
     });
 
     if (!feature) {
-      return NextResponse.json(
+      return adminJson(
         { error: "not_found", message: "Feature not found" },
         { status: 404 }
       );
     }
 
-    return NextResponse.json({
+    return adminJson({
       success: true,
       feature,
       message: `Feature status updated to ${status}`,
-    }, { headers: ADMIN_HEADERS });
-  } catch {
-    return NextResponse.json(
+    });
+  } catch (error) {
+    if (error instanceof RoadmapUnavailableError) throw error;
+    return adminJson(
       { error: "invalid_json", message: "Invalid JSON body" },
       { status: 400 }
     );
   }
-}
+});

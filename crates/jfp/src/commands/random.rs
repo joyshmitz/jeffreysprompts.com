@@ -11,7 +11,6 @@ use std::process::ExitCode;
 use rand::prelude::IndexedRandom;
 use serde::Serialize;
 
-use crate::registry::bundled_prompts;
 use crate::storage::Database;
 use crate::types::Prompt;
 
@@ -51,26 +50,17 @@ pub fn run(
     use_json: bool,
 ) -> ExitCode {
     // Open database
-    let db = match Database::open() {
+    let db = match Database::open_catalog() {
         Ok(db) => db,
         Err(e) => {
             if use_json {
-                eprintln!(r#"{{"error": "database_error", "message": "{}"}}"#, e);
+                println!(r#"{{"error": "database_error", "message": "{}"}}"#, e);
             } else {
                 eprintln!("Error opening database: {}", e);
             }
             return ExitCode::FAILURE;
         }
     };
-
-    // Seed if empty
-    let count = db.prompt_count().unwrap_or(0);
-    if count == 0 {
-        let prompts = bundled_prompts();
-        for prompt in &prompts {
-            let _ = db.upsert_prompt(prompt);
-        }
-    }
 
     // Get filtered prompts
     let prompts = match db.list_prompts_filtered(
@@ -81,7 +71,7 @@ pub fn run(
         Ok(p) => p,
         Err(e) => {
             if use_json {
-                eprintln!(r#"{{"error": "database_error", "message": "{}"}}"#, e);
+                println!(r#"{{"error": "database_error", "message": "{}"}}"#, e);
             } else {
                 eprintln!("Error listing prompts: {}", e);
             }
@@ -131,7 +121,7 @@ pub fn run(
         match serde_json::to_string_pretty(&output) {
             Ok(json) => println!("{}", json),
             Err(e) => {
-                eprintln!(r#"{{"error": "serialization_error", "message": "{}"}}"#, e);
+                println!(r#"{{"error": "serialization_error", "message": "{}"}}"#, e);
                 return ExitCode::FAILURE;
             }
         }

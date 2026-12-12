@@ -12,9 +12,10 @@ import { spawn } from "child_process";
 import { existsSync } from "fs";
 import { join } from "path";
 import { platform } from "os";
+import { version } from "../../package.json";
 import { getHomeDir } from "../lib/config";
 import { isLoggedIn, loadCredentials } from "../lib/credentials";
-import { shouldOutputJson } from "../lib/utils";
+import { shouldOutputJson, writeJsonStdout } from "../lib/utils";
 import { loadRegistry } from "../lib/registry-loader";
 
 interface JsonOptions {
@@ -67,14 +68,12 @@ async function requirePremium(options: { json?: boolean }, action: string): Prom
   const loggedIn = await isLoggedIn();
   if (!loggedIn) {
     if (shouldOutputJson(options)) {
-      console.log(
-        JSON.stringify({
-          error: true,
-          code: "not_authenticated",
-          message: `${action} requires login.`,
-          hint: "Run 'jfp login' to sign in",
-        })
-      );
+      await writeJsonStdout({
+        error: true,
+        code: "not_authenticated",
+        message: `${action} requires login.`,
+        hint: "Run 'jfp login' to sign in",
+      });
     } else {
       console.log(chalk.yellow(`${action} requires login.`));
       console.log(chalk.dim("Run 'jfp login' to sign in to JeffreysPrompts Premium"));
@@ -86,14 +85,12 @@ async function requirePremium(options: { json?: boolean }, action: string): Prom
   if (creds?.tier === "premium") return;
 
   if (shouldOutputJson(options)) {
-    console.log(
-      JSON.stringify({
-        error: true,
-        code: "premium_required",
-        message: `${action} requires a JeffreysPrompts Pro subscription.`,
-        hint: "Visit https://pro.jeffreysprompts.com/pricing to upgrade",
-      })
-    );
+    await writeJsonStdout({
+      error: true,
+      code: "premium_required",
+      message: `${action} requires a JeffreysPrompts Pro subscription.`,
+      hint: "Visit https://pro.jeffreysprompts.com/pricing to upgrade",
+    });
   } else {
     console.log(chalk.yellow(`${action} requires a JeffreysPrompts Pro subscription.`));
     console.log(chalk.dim("Upgrade at https://pro.jeffreysprompts.com/pricing"));
@@ -125,7 +122,7 @@ export async function categoriesCommand(options: JsonOptions): Promise<void> {
       name: cat,
       count: counts[cat] ?? 0,
     }));
-    console.log(JSON.stringify(data, null, 2));
+    await writeJsonStdout(data, true);
     return;
   }
 
@@ -163,7 +160,7 @@ export async function tagsCommand(options: JsonOptions): Promise<void> {
       name: tag,
       count: counts[tag] ?? 0,
     }));
-    console.log(JSON.stringify(data, null, 2));
+    await writeJsonStdout(data, true);
     return;
   }
 
@@ -184,9 +181,7 @@ export async function tagsSuggestCommand(
 ): Promise<void> {
   if (!id) {
     if (shouldOutputJson(options)) {
-      console.log(
-        JSON.stringify({ error: true, code: "missing_prompt", message: "Provide a prompt id to suggest tags for." })
-      );
+      await writeJsonStdout({ error: true, code: "missing_prompt", message: "Provide a prompt id to suggest tags for." });
     } else {
       console.error(chalk.red("Missing prompt id. Example: jfp tags suggest idea-wizard"));
     }
@@ -201,7 +196,7 @@ export async function tagsSuggestCommand(
 
   if (!Number.isFinite(maxTags) || maxTags <= 0) {
     if (shouldOutputJson(options)) {
-      console.log(JSON.stringify({ error: true, code: "invalid_limit", message: "Invalid --limit value." }));
+      await writeJsonStdout({ error: true, code: "invalid_limit", message: "Invalid --limit value." });
     } else {
       console.error(chalk.red("Invalid --limit value. Provide a positive number."));
     }
@@ -210,7 +205,7 @@ export async function tagsSuggestCommand(
 
   if (!Number.isFinite(maxSimilar) || maxSimilar <= 0) {
     if (shouldOutputJson(options)) {
-      console.log(JSON.stringify({ error: true, code: "invalid_similar", message: "Invalid --similar value." }));
+      await writeJsonStdout({ error: true, code: "invalid_similar", message: "Invalid --similar value." });
     } else {
       console.error(chalk.red("Invalid --similar value. Provide a positive number."));
     }
@@ -219,7 +214,7 @@ export async function tagsSuggestCommand(
 
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
     if (shouldOutputJson(options)) {
-      console.log(JSON.stringify({ error: true, code: "invalid_threshold", message: "Invalid --threshold value." }));
+      await writeJsonStdout({ error: true, code: "invalid_threshold", message: "Invalid --threshold value." });
     } else {
       console.error(chalk.red("Invalid --threshold value. Provide a number between 0 and 1."));
     }
@@ -231,7 +226,7 @@ export async function tagsSuggestCommand(
 
   if (!prompt) {
     if (shouldOutputJson(options)) {
-      console.log(JSON.stringify({ error: true, code: "prompt_not_found", message: `Prompt not found: ${id}` }));
+      await writeJsonStdout({ error: true, code: "prompt_not_found", message: `Prompt not found: ${id}` });
     } else {
       console.error(chalk.red(`Prompt not found: ${id}`));
     }
@@ -247,28 +242,25 @@ export async function tagsSuggestCommand(
   });
 
   if (shouldOutputJson(options)) {
-    console.log(
-      JSON.stringify(
-        {
-          promptId: prompt.id,
-          promptTitle: prompt.title,
-          suggestions: {
-            tags: suggestions.tags,
-            categories: suggestions.categories,
-            descriptions: suggestions.descriptions,
-          },
-          similar: suggestions.similar.map((item) => ({
-            id: item.prompt.id,
-            title: item.prompt.title,
-            score: item.score,
-            sharedTags: item.sharedTags,
-            sharedTokens: item.sharedTokens,
-            titleMatch: item.titleMatch,
-          })),
+    await writeJsonStdout(
+      {
+        promptId: prompt.id,
+        promptTitle: prompt.title,
+        suggestions: {
+          tags: suggestions.tags,
+          categories: suggestions.categories,
+          descriptions: suggestions.descriptions,
         },
-        null,
-        2
-      )
+        similar: suggestions.similar.map((item) => ({
+          id: item.prompt.id,
+          title: item.prompt.title,
+          score: item.score,
+          sharedTags: item.sharedTags,
+          sharedTokens: item.sharedTokens,
+          titleMatch: item.titleMatch,
+        })),
+      },
+      true
     );
     return;
   }
@@ -319,7 +311,7 @@ export async function dedupeScanCommand(options: DedupeOptions): Promise<void> {
 
   if (!Number.isFinite(minScore) || minScore < 0 || minScore > 1) {
     if (shouldOutputJson(options)) {
-      console.log(JSON.stringify({ error: true, code: "invalid_min_score", message: "Invalid --min-score value." }));
+      await writeJsonStdout({ error: true, code: "invalid_min_score", message: "Invalid --min-score value." });
     } else {
       console.error(chalk.red("Invalid --min-score value. Provide a number between 0 and 1."));
     }
@@ -328,7 +320,7 @@ export async function dedupeScanCommand(options: DedupeOptions): Promise<void> {
 
   if (!Number.isFinite(maxPairs) || maxPairs <= 0) {
     if (shouldOutputJson(options)) {
-      console.log(JSON.stringify({ error: true, code: "invalid_limit", message: "Invalid --limit value." }));
+      await writeJsonStdout({ error: true, code: "invalid_limit", message: "Invalid --limit value." });
     } else {
       console.error(chalk.red("Invalid --limit value. Provide a positive number."));
     }
@@ -344,20 +336,17 @@ export async function dedupeScanCommand(options: DedupeOptions): Promise<void> {
   });
 
   if (shouldOutputJson(options)) {
-    console.log(
-      JSON.stringify(
-        duplicates.map((candidate) => ({
-          promptA: { id: candidate.promptA.id, title: candidate.promptA.title },
-          promptB: { id: candidate.promptB.id, title: candidate.promptB.title },
-          score: candidate.score,
-          reasons: candidate.reasons,
-          sharedTags: candidate.sharedTags,
-          sharedTokens: candidate.sharedTokens,
-          titleMatch: candidate.titleMatch,
-        })),
-        null,
-        2
-      )
+    await writeJsonStdout(
+      duplicates.map((candidate) => ({
+        promptA: { id: candidate.promptA.id, title: candidate.promptA.title },
+        promptB: { id: candidate.promptB.id, title: candidate.promptB.title },
+        score: candidate.score,
+        reasons: candidate.reasons,
+        sharedTags: candidate.sharedTags,
+        sharedTokens: candidate.sharedTokens,
+        titleMatch: candidate.titleMatch,
+      })),
+      true
     );
     return;
   }
@@ -462,26 +451,47 @@ export async function doctorCommand(options: JsonOptions): Promise<void> {
   }
 
   // Check clipboard availability
-  const clipboardCmd =
-    platform() === "darwin"
-      ? "pbcopy"
-      : platform() === "win32"
-        ? "clip"
-        : "xclip";
+  let hasClipboard = false;
+  let clipboardCmdStr = platform() === "darwin" ? "pbcopy" : platform() === "win32" ? "clip" : "wl-copy, xclip, or xsel";
 
   try {
     // Use 'where' on Windows, 'which' on Unix
     const whichCmd = platform() === "win32" ? "where" : "which";
-    const which = spawn(whichCmd, [clipboardCmd]);
-    const hasClipboard = await new Promise<boolean>((resolve) => {
-      which.on("close", (code) => resolve(code === 0));
-      which.on("error", () => resolve(false));
-    });
+    
+    const checkCmd = async (cmd: string) => {
+      return new Promise<boolean>((resolve) => {
+        const which = spawn(whichCmd, [cmd]);
+        which.on("close", (code) => resolve(code === 0));
+        which.on("error", () => resolve(false));
+      });
+    };
+
+    if (platform() === "darwin") {
+      hasClipboard = await checkCmd("pbcopy");
+      if (hasClipboard) clipboardCmdStr = "pbcopy";
+    } else if (platform() === "win32") {
+      hasClipboard = await checkCmd("clip");
+      if (hasClipboard) clipboardCmdStr = "clip";
+    } else {
+      if (await checkCmd("wl-copy")) {
+        hasClipboard = true;
+        clipboardCmdStr = "wl-copy";
+      } else if (await checkCmd("xclip")) {
+        hasClipboard = true;
+        clipboardCmdStr = "xclip";
+      } else if (await checkCmd("xsel")) {
+        hasClipboard = true;
+        clipboardCmdStr = "xsel";
+      } else if (await checkCmd("pbcopy")) { // WSL or unusual setups
+        hasClipboard = true;
+        clipboardCmdStr = "pbcopy";
+      }
+    }
 
     results.push({
       check: "Clipboard command",
       status: hasClipboard ? "ok" : "warning",
-      message: hasClipboard ? `${clipboardCmd} available` : `${clipboardCmd} not found`,
+      message: hasClipboard ? `${clipboardCmdStr} available` : `${clipboardCmdStr} not found`,
     });
   } catch {
     results.push({
@@ -503,16 +513,16 @@ export async function doctorCommand(options: JsonOptions): Promise<void> {
     if (hasBun) {
       // Check version
       const bunVer = spawn("bun", ["--version"]);
-      let version = "";
+      let bunVersion = "";
       bunVer.stdout.on("data", (data) => {
-        version += data.toString().trim();
+        bunVersion += data.toString().trim();
       });
       await new Promise<void>((resolve) => bunVer.on("close", () => resolve()));
       
       results.push({
         check: "Bun runtime",
         status: "ok",
-        message: `Available (v${version})`,
+        message: `Available (v${bunVersion})`,
       });
     } else {
       results.push({
@@ -533,7 +543,7 @@ export async function doctorCommand(options: JsonOptions): Promise<void> {
   });
 
   if (shouldOutputJson(options)) {
-    console.log(JSON.stringify({ results }, null, 2));
+    await writeJsonStdout({ results }, true);
     return;
   }
 
@@ -557,6 +567,7 @@ export async function doctorCommand(options: JsonOptions): Promise<void> {
 /**
  * Show about information with ASCII banner
  */
+
 export async function aboutCommand(options: JsonOptions): Promise<void> {
   const registry = await loadRegistry();
   // Recalculate dynamic stats
@@ -566,7 +577,7 @@ export async function aboutCommand(options: JsonOptions): Promise<void> {
   const info = {
     name: "jfp",
     description: "JeffreysPrompts CLI - Agent-optimized prompt access",
-    version: "1.0.0",
+    version,
     website: "https://jeffreysprompts.com",
     github: "https://github.com/Dicklesworthstone/jeffreysprompts.com",
     author: "Jeffrey Emanuel",
@@ -577,7 +588,7 @@ export async function aboutCommand(options: JsonOptions): Promise<void> {
   };
 
   if (shouldOutputJson(options)) {
-    console.log(JSON.stringify(info, null, 2));
+    await writeJsonStdout(info, true);
     return;
   }
 

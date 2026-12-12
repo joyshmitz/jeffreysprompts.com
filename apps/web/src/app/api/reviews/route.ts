@@ -7,18 +7,14 @@ import {
   submitReview,
   REVIEW_MAX_LENGTH,
   type ReviewSortBy,
-} from "@/lib/reviews/review-store";
+} from "@/lib/reviews/review-repository";
+import { checkReviewWriteQuota, withReviewStore } from "@/lib/reviews/review-http";
 import { isRatingContentType } from "@/lib/ratings/rating-store";
-import { createRateLimiter, getTrustedClientIp } from "@/lib/rate-limit";
 import { getOrCreateUserId, getUserIdFromRequest } from "@/lib/user-id";
+import { checkCommunityWriteAccess } from "@/lib/moderation/moderation-http";
 
 const MAX_ID_LENGTH = 200;
 
-const reviewRateLimiter = createRateLimiter({
-  name: "reviews",
-  windowMs: 60 * 60 * 1000, // 1 hour
-  maxRequests: 20,
-});
 const MAX_LIMIT = 50;
 const DEFAULT_LIMIT = 10;
 
@@ -47,7 +43,7 @@ const VALID_SORT_VALUES = new Set<ReviewSortBy>(["newest", "oldest", "most-helpf
  *
  * Returns list of reviews with pagination info
  */
-export async function GET(request: NextRequest) {
+export const GET = withReviewStore(async function GET(request: NextRequest) {
   const searchParams = request.nextUrl.searchParams;
   const contentType = normalizeText(searchParams.get("contentType") ?? "");
   const contentId = normalizeText(searchParams.get("contentId") ?? "");
@@ -74,7 +70,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Invalid content id." }, { status: 400 });
   }
 
-  const { reviews, total, hasMore } = listReviewsForContent({
+  const { reviews, total, hasMore } = await listReviewsForContent({
     contentType,
     contentId,
     limit,
@@ -83,8 +79,10 @@ export async function GET(request: NextRequest) {
     sortBy,
   });
 
-  const summary = getReviewSummary({ contentType, contentId });
-  const userReview = userId ? getUserReview({ contentType, contentId, userId }) : null;
+  const [summary, userReview] = await Promise.all([
+    getReviewSummary({ contentType, contentId }),
+    userId ? getUserReview({ contentType, contentId, userId }) : null,
+  ]);
 
   // User-specific data means private caching
   const cacheControl = userId
@@ -109,7 +107,7 @@ export async function GET(request: NextRequest) {
       },
     }
   );
-}
+});
 
 /**
  * POST /api/reviews
@@ -123,18 +121,9 @@ export async function GET(request: NextRequest) {
  *
  * Returns the created/updated review
  */
-export async function POST(request: NextRequest) {
-  const clientIp = getTrustedClientIp(request);
-  const rateLimit = await reviewRateLimiter.check(clientIp);
-  if (!rateLimit.allowed) {
-    return NextResponse.json(
-      { error: "Too many reviews. Please try again later." },
-      {
-        status: 429,
-        headers: { "Retry-After": String(rateLimit.retryAfterSeconds) },
-      }
-    );
-  }
+export const POST = withReviewStore(async function POST(request: NextRequest) {
+  const quotaResponse = await checkReviewWriteQuota(request);
+  if (quotaResponse) return quotaResponse;
 
   let payload: Record<string, unknown>;
 
@@ -184,8 +173,10 @@ export async function POST(request: NextRequest) {
   }
 
   const { userId, cookie } = getOrCreateUserId(request);
+  const moderationResponse = await checkCommunityWriteAccess(userId);
+  if (moderationResponse) return moderationResponse;
 
-  const result = submitReview({
+  const result = await submitReview({
     contentType,
     contentId,
     userId,
@@ -206,4 +197,4 @@ export async function POST(request: NextRequest) {
   }
 
   return response;
-}
+});

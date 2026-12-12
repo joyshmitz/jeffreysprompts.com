@@ -1,9 +1,11 @@
 "use client";
 
-import { Suspense, useMemo, useCallback, useState, useEffect, useRef } from "react";
+import dynamic from "next/dynamic";
+import { Suspense, useMemo, useCallback, useState, useEffect, useRef, useDeferredValue, type ComponentProps } from "react";
 import Link from "next/link";
+import { useLocale } from "next-intl";
 import { AlertTriangle, Sparkles, X } from "lucide-react";
-import { prompts, categories, tags } from "@jeffreysprompts/core/prompts/registry";
+import { useRegistry } from "@/contexts/registry-context";
 import { searchPrompts } from "@jeffreysprompts/core/search/engine";
 import { Hero } from "@/components/Hero";
 import { PromptGrid } from "@/components/PromptGrid";
@@ -12,19 +14,29 @@ import { TagFilter } from "@/components/TagFilter";
 import { SortSelector } from "@/components/SortSelector";
 import { RatingFilter } from "@/components/RatingFilter";
 import { ActiveFilterChips } from "@/components/ActiveFilterChips";
-import { PromptDetailModal } from "@/components/PromptDetailModal";
 import { Button } from "@/components/ui/button";
 import { ErrorBoundary } from "@/components/ui/error-boundary";
 import { useFilterState } from "@/hooks/useFilterState";
 import { useAllRatings } from "@/hooks/useAllRatings";
+import { useFeaturedPrompts } from "@/hooks/useFeaturedPrompts";
 import { FeaturedPromptsSection, ForYouPromptsSection } from "@/components/landing";
-import { RecentlyViewedSidebar } from "@/components/history/RecentlyViewedSidebar";
-import { Leaderboard } from "@/components/ratings/Leaderboard";
 import { AnimatedSection } from "@/components/AnimatedSection";
+import { ReferralQueryProcessor } from "@/components/referral/ReferralQueryProcessor";
+import { localizeHref } from "@/i18n/config";
 import { trackEvent } from "@/lib/analytics";
 import { trackHistoryView } from "@/lib/history/client";
 import { useAnnounceCount } from "@/hooks/useAnnounce";
 import type { Prompt, PromptCategory } from "@jeffreysprompts/core/prompts/types";
+
+const PromptDetailModal = dynamic(() => import("@/components/PromptDetailModal").then(mod => mod.PromptDetailModal), { ssr: false });
+const Leaderboard = dynamic(() => import("@/components/ratings/Leaderboard").then(mod => mod.Leaderboard), { 
+  ssr: true, 
+  loading: () => <div className="h-[400px] animate-pulse bg-neutral-100 dark:bg-neutral-800 rounded-xl" /> 
+});
+const RecentlyViewedSidebar = dynamic(() => import("@/components/history/RecentlyViewedSidebar").then(mod => mod.RecentlyViewedSidebar), { 
+  ssr: false, // Relies on client-side localStorage
+  loading: () => <div className="h-[300px] animate-pulse bg-neutral-100 dark:bg-neutral-800 rounded-xl" /> 
+});
 
 function PromptGridFallback({ onRefresh }: { onRefresh: () => void }) {
   return (
@@ -43,10 +55,37 @@ function PromptGridFallback({ onRefresh }: { onRefresh: () => void }) {
   );
 }
 
+const PAGE_SIZE = 48;
+
+function BrowsePromptGrid({ prompts, ...props }: ComponentProps<typeof PromptGrid>) {
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  const visible = useMemo(() => prompts.slice(0, limit), [prompts, limit]);
+  return (
+    <>
+      <PromptGrid prompts={visible} {...props} />
+      {prompts.length > PAGE_SIZE && (
+        <div className="mt-8 flex flex-col items-center gap-3">
+          <p className="text-sm text-muted-foreground" role="status">
+            Showing {visible.length} of {prompts.length} prompts
+          </p>
+          {limit < prompts.length && (
+            <Button variant="outline" onClick={() => setLimit((count) => count + PAGE_SIZE)}>
+              Show more prompts
+            </Button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 function HomeContent() {
+  const locale = useLocale();
+  const { prompts, categories, tags, promptsMap, scorerIndex } = useRegistry();
   const { filters, setQuery, setCategory, setTags, setSortBy, setMinRating, clearFilters, hasActiveFilters } =
     useFilterState();
   const { summaries: ratingSummaries, loading: ratingsLoading } = useAllRatings();
+  const deferredQuery = useDeferredValue(filters.query);
 
   // Modal state for viewing prompt details
   const [selectedPrompt, setSelectedPrompt] = useState<Prompt | null>(null);
@@ -61,150 +100,68 @@ function HomeContent() {
   // Screen reader announcements for filter results
   const announceResults = useAnnounceCount();
 
-  // Compute category counts based on current filters (but ignoring category filter itself)
-  const categoryCounts = useMemo(() => {
-    const counts: Record<PromptCategory, number> = {} as Record<PromptCategory, number>;
-    
-    // Apply search query and tag filters, but NOT category filter
-    let results = [...prompts];
-    if (filters.query.trim()) {
-      const searchResults = searchPrompts(filters.query, {
-        tags: filters.tags.length > 0 ? filters.tags : undefined,
-        limit: 500,
-      });
-      results = searchResults.map((r) => r.prompt);
-    } else if (filters.tags.length > 0) {
-      results = results.filter((p) =>
-        filters.tags.some((tag) => p.tags.includes(tag))
-      );
-    }
+  // Shared search results to avoid calling searchPrompts multiple times per render
+  const baseSearchResults = useMemo(() => {
+    if (!deferredQuery.trim()) return null;
+    // An unbounded limit selects the scorer’s full-sort path instead of inserting each match into a top-K list.
+    return searchPrompts(deferredQuery.trim(), { limit: Infinity, promptsMap, scorerIndex }).map((r) => r.prompt);
+  }, [deferredQuery, promptsMap, scorerIndex]);
 
-    for (const prompt of results) {
-      counts[prompt.category] = (counts[prompt.category] ?? 0) + 1;
-    }
-    return counts;
-  }, [filters.query, filters.tags]);
+  // Published curation takes precedence over the embedded discovery defaults.
+  const featuredPrompts = useFeaturedPrompts(prompts);
 
-  // Compute tag counts based on current filters (but ignoring tags filter itself)
-  const tagCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    
-    // Apply search query and category filters, but NOT tag filter
-    let results = [...prompts];
-    if (filters.query.trim()) {
-      const searchResults = searchPrompts(filters.query, {
-        category: filters.category ?? undefined,
-        limit: 500,
-      });
-      results = searchResults.map((r) => r.prompt);
-    } else if (filters.category) {
-      results = results.filter((p) => p.category === filters.category);
-    }
+  const featuredPromptIds = useMemo(() => new Set(featuredPrompts.map((prompt) => prompt.id)), [featuredPrompts]);
 
-    for (const prompt of results) {
-      for (const tag of prompt.tags) {
-        counts[tag] = (counts[tag] ?? 0) + 1;
+  // Counts respect every active filter except the facet being counted.
+  // Keep the relevance order from search when no explicit sort is requested.
+  const { filteredPrompts, categoryCounts, tagCounts } = useMemo(() => {
+    const categoryCounts = Object.create(null) as Record<PromptCategory, number>;
+    const tagCounts = Object.create(null) as Record<string, number>;
+    const filteredPrompts: Prompt[] = [];
+
+    for (const prompt of baseSearchResults ?? prompts) {
+      const rating = ratingSummaries[prompt.id];
+      if (filters.minRating > 0 && (!rating?.total || rating.approvalRate < filters.minRating)) continue;
+
+      const matchesCategory = !filters.category || prompt.category === filters.category;
+      const matchesTags = !filters.tags.length || filters.tags.some((tag) => prompt.tags.includes(tag));
+      if (matchesTags) categoryCounts[prompt.category] = (categoryCounts[prompt.category] ?? 0) + 1;
+      if (matchesCategory) {
+        for (const tag of prompt.tags) tagCounts[tag] = (tagCounts[tag] ?? 0) + 1;
+      }
+      // Unfiltered landing pages already show these cards in the featured section.
+      if (matchesCategory && matchesTags && (hasActiveFilters || !featuredPromptIds.has(prompt.id))) {
+        filteredPrompts.push(prompt);
       }
     }
-    return counts;
-  }, [filters.query, filters.category]);
+
+    if (filters.sortBy === "newest") {
+      filteredPrompts.sort((a, b) => (b.updatedAt ?? b.created).localeCompare(a.updatedAt ?? a.created));
+    } else if (filters.sortBy === "rating" || filters.sortBy === "votes") {
+      filteredPrompts.sort((a, b) => {
+        const first = ratingSummaries[a.id];
+        const second = ratingSummaries[b.id];
+        if (filters.sortBy === "rating") {
+          const approval = (second?.approvalRate ?? 0) - (first?.approvalRate ?? 0);
+          if (approval) return approval;
+        }
+        return (second?.total ?? 0) - (first?.total ?? 0);
+      });
+    }
+
+    return { filteredPrompts, categoryCounts, tagCounts };
+  }, [baseSearchResults, prompts, ratingSummaries, filters, hasActiveFilters, featuredPromptIds]);
 
   // Count active filters for badge
   const filterCount = useMemo(() => {
     let count = 0;
     if (filters.query) count++;
     if (filters.category) count++;
+    if (filters.minRating > 0) count++;
+    if (filters.sortBy !== "default") count++;
     count += filters.tags.length;
     return count;
-  }, [filters.query, filters.category, filters.tags]);
-
-  // Get featured prompts (featured first, then by creation date)
-  const featuredPrompts = useMemo(() => {
-    const featured = prompts.filter((p) => p.featured);
-    if (featured.length >= 6) return featured.slice(0, 6);
-    // Fill with non-featured prompts if not enough featured
-    const nonFeatured = prompts.filter((p) => !p.featured);
-    return [...featured, ...nonFeatured].slice(0, 6);
-  }, []);
-
-  // Filter and sort prompts based on search, category, tags, and sort option
-  const filteredPrompts = useMemo(() => {
-    let results: Prompt[];
-
-    if (filters.query.trim()) {
-      const searchResults = searchPrompts(filters.query, {
-        category: filters.category ?? undefined,
-        tags: filters.tags.length > 0 ? filters.tags : undefined,
-        limit: 40, // Reasonable limit for search results
-      });
-      results = searchResults.map((r) => r.prompt);
-    } else {
-      // Exclude featured prompts from the main grid if no filters are active to avoid duplication
-      const baseResults = hasActiveFilters 
-        ? [...prompts] 
-        : prompts.filter(p => !featuredPrompts.some(fp => fp.id === p.id));
-
-      results = baseResults;
-
-      if (filters.category) {
-        results = results.filter((p) => p.category === filters.category);
-      }
-
-      if (filters.tags.length > 0) {
-        results = results.filter((p) =>
-          filters.tags.some((tag) => p.tags.includes(tag))
-        );
-      }
-      
-      // Limit total non-search results to keep grid performant
-      if (!hasActiveFilters) {
-        results = results.slice(0, 48);
-      }
-    }
-
-    // Apply minimum rating filter
-    if (filters.minRating > 0) {
-      results = results.filter((p) => {
-        const summary = ratingSummaries[p.id];
-        // Include prompts with no ratings if minRating is low, or exclude if they don't meet threshold
-        if (!summary || summary.total === 0) {
-          return false; // Exclude unrated prompts when filtering by rating
-        }
-        return summary.approvalRate >= filters.minRating;
-      });
-    }
-
-    // Apply sorting
-    if (filters.sortBy !== "default") {
-      results = [...results].sort((a, b) => {
-        switch (filters.sortBy) {
-          case "rating": {
-            const ratingA = ratingSummaries[a.id]?.approvalRate ?? 0;
-            const ratingB = ratingSummaries[b.id]?.approvalRate ?? 0;
-            // Higher rating first, then by votes as tiebreaker
-            if (ratingB !== ratingA) return ratingB - ratingA;
-            const votesA = ratingSummaries[a.id]?.total ?? 0;
-            const votesB = ratingSummaries[b.id]?.total ?? 0;
-            return votesB - votesA;
-          }
-          case "votes": {
-            const votesA = ratingSummaries[a.id]?.total ?? 0;
-            const votesB = ratingSummaries[b.id]?.total ?? 0;
-            return votesB - votesA;
-          }
-          case "newest": {
-            const dateA = a.updatedAt ?? a.created ?? "";
-            const dateB = b.updatedAt ?? b.created ?? "";
-            return dateB.localeCompare(dateA);
-          }
-          default:
-            return 0;
-        }
-      });
-    }
-
-    return results;
-  }, [filters, ratingSummaries, hasActiveFilters, featuredPrompts]);
+  }, [filters.category, filters.minRating, filters.query, filters.sortBy, filters.tags.length]);
 
   const handlePromptClick = useCallback((prompt: Prompt) => {
     if (modalCloseTimerRef.current) {
@@ -255,12 +212,21 @@ function HomeContent() {
     }
 
     if (queryChanged && filters.query.trim()) {
-      trackEvent("search", { query: filters.query.trim(), source: "browse" });
       trackHistoryView({ resourceType: "search", searchQuery: filters.query.trim(), source: "browse" });
     }
 
     previousFiltersRef.current = filters;
   }, [filters]);
+
+  const lastSearch = useRef("");
+  useEffect(() => {
+    // Wait for the displayed results to catch up with the URL before counting a search.
+    if (filters.query !== deferredQuery) return;
+    const query = deferredQuery.trim();
+    if (lastSearch.current === query) return;
+    lastSearch.current = query;
+    if (query) trackEvent("search", { queryLength: query.length, resultCount: filteredPrompts.length, source: "browse" });
+  }, [filters.query, deferredQuery, filteredPrompts.length]);
 
   // Announce filtered results count to screen readers
   useEffect(() => {
@@ -292,6 +258,8 @@ function HomeContent() {
 
   return (
     <div className="min-h-screen bg-neutral-50 dark:bg-neutral-950">
+      <ReferralQueryProcessor />
+
       {/* Hero Section */}
       <Hero
         promptCount={prompts.length}
@@ -309,6 +277,7 @@ function HomeContent() {
             prompts={featuredPrompts}
             totalCount={prompts.length}
             onPromptClick={handlePromptClick}
+            ratingSummaries={ratingSummaries}
           />
         </ErrorBoundary>
       )}
@@ -319,6 +288,7 @@ function HomeContent() {
           <ForYouPromptsSection
             prompts={prompts}
             onPromptClick={handlePromptClick}
+            ratingSummaries={ratingSummaries}
           />
         </ErrorBoundary>
       )}
@@ -351,13 +321,13 @@ function HomeContent() {
               counts={categoryCounts}
             />
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {/* Rating filter */}
               <RatingFilter
                 value={filters.minRating}
                 onChange={setMinRating}
                 disabled={ratingsLoading}
-                className="w-[140px]"
+                className="w-full sm:w-[140px]"
               />
 
               {/* Sort selector */}
@@ -365,7 +335,7 @@ function HomeContent() {
                 value={filters.sortBy}
                 onChange={setSortBy}
                 disabled={ratingsLoading}
-                className="w-[160px]"
+                className="w-full sm:w-[160px]"
               />
 
               {/* Clear all filters */}
@@ -439,7 +409,9 @@ function HomeContent() {
                   </>
                 ) : (
                   <p className="text-sm text-neutral-500 dark:text-neutral-400">
-                    Showing {filteredPrompts.length} prompts
+                    {filteredPrompts.length === 0 && featuredPrompts.length > 0
+                      ? "All prompts are featured above"
+                      : `${filteredPrompts.length} prompt${filteredPrompts.length === 1 ? "" : "s"} to browse`}
                   </p>
                 )}
               </div>
@@ -447,10 +419,14 @@ function HomeContent() {
 
             {/* Prompt Grid */}
             <ErrorBoundary fallback={<PromptGridFallback onRefresh={handleRefresh} />}>
-              <PromptGrid
-                prompts={filteredPrompts}
-                onPromptClick={handlePromptClick}
-              />
+              {(hasActiveFilters || filteredPrompts.length > 0 || !featuredPrompts.length) && (
+                <BrowsePromptGrid
+                  key={JSON.stringify([deferredQuery, filters.category, filters.tags, filters.minRating, filters.sortBy])}
+                  prompts={filteredPrompts}
+                  ratingSummaries={ratingSummaries}
+                  onPromptClick={handlePromptClick}
+                />
+              )}
             </ErrorBoundary>
           </div>
 
@@ -487,10 +463,10 @@ function HomeContent() {
               >
                 GitHub
               </a>
-              <Link href="/help" className="hover:text-neutral-900 dark:hover:text-white transition-colors">
+              <Link href={localizeHref(locale, "/help")} className="hover:text-neutral-900 dark:hover:text-white transition-colors">
                 Help
               </Link>
-              <Link href="/contribute" className="hover:text-neutral-900 dark:hover:text-white transition-colors">
+              <Link href={localizeHref(locale, "/contribute")} className="hover:text-neutral-900 dark:hover:text-white transition-colors">
                 Contribute
               </Link>
             </div>
@@ -524,7 +500,7 @@ function HomeContent() {
 
       {/* Prompt Detail Modal */}
       <PromptDetailModal
-        prompt={selectedPrompt}
+        prompt={selectedPrompt ? (promptsMap.get(selectedPrompt.id) ?? selectedPrompt) : null}
         open={isModalOpen}
         onClose={handleModalClose}
       />

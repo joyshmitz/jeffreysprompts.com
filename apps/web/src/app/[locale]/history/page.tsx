@@ -2,13 +2,16 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useLocale } from "next-intl";
 import { ArrowLeft, Clock, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/components/ui/toast";
-import { getPrompt } from "@jeffreysprompts/core/prompts/registry";
+import { localizeHref } from "@/i18n/config";
+import { useRegistry } from "@/contexts/registry-context";
+import { resolveHistoryEntry } from "@/lib/history/resolve-entry";
 import { clearHistoryForUser, getOrCreateLocalUserId, listHistory } from "@/lib/history/client";
 import type { ViewHistoryEntry } from "@/lib/history/types";
 
@@ -24,6 +27,8 @@ function formatTimestamp(value: string) {
 }
 
 export default function HistoryPage() {
+  const locale = useLocale();
+  const catalog = useRegistry();
   const { success, error } = useToast();
   const [items, setItems] = useState<ViewHistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -45,15 +50,23 @@ export default function HistoryPage() {
   }, []);
 
   useEffect(() => {
-    loadHistory();
+    void loadHistory();
+    const handleUpdate = () => { void loadHistory(); };
+    window.addEventListener("jfp:history-update", handleUpdate);
+    window.addEventListener("online", handleUpdate);
+    return () => {
+      window.removeEventListener("jfp:history-update", handleUpdate);
+      window.removeEventListener("online", handleUpdate);
+    };
   }, [loadHistory]);
 
   const handleClear = useCallback(async () => {
     setClearing(true);
     try {
-      await clearHistoryForUser();
+      const synced = await clearHistoryForUser();
       setItems([]);
-      success("History cleared", "Your recently viewed history has been removed");
+      success(synced ? "History cleared" : "History cleared on this device",
+        synced ? "Recently viewed items removed" : "Server history will clear the next time you use history online.");
     } catch {
       error("Unable to clear history", "Please try again later");
     } finally {
@@ -61,39 +74,10 @@ export default function HistoryPage() {
     }
   }, [success, error]);
 
-  const resolvedItems = useMemo(() => {
-    return items.map((entry) => {
-      if (entry.resourceType === "prompt" && entry.resourceId) {
-        const prompt = getPrompt(entry.resourceId);
-        return {
-          ...entry,
-          title: prompt?.title ?? entry.resourceId,
-          category: prompt?.category ?? null,
-          href: prompt ? `/prompts/${prompt.id}` : null,
-          kindLabel: "Prompt",
-        };
-      }
-
-      if (entry.resourceType === "search") {
-        const searchQuery = entry.searchQuery ?? "";
-        return {
-          ...entry,
-          title: searchQuery ? `Search: ${searchQuery}` : "Search",
-          category: null,
-          href: searchQuery ? `/?q=${encodeURIComponent(searchQuery)}` : "/",
-          kindLabel: "Search",
-        };
-      }
-
-      return {
-        ...entry,
-        title: entry.resourceId ?? entry.resourceType,
-        category: null,
-        href: null,
-        kindLabel: entry.resourceType,
-      };
-    });
-  }, [items]);
+  const resolvedItems = useMemo(
+    () => items.map((entry) => resolveHistoryEntry(entry, locale, catalog)),
+    [items, locale, catalog]
+  );
 
   const filteredItems = useMemo(() => {
     const term = query.trim().toLowerCase();
@@ -112,7 +96,7 @@ export default function HistoryPage() {
       <div className="border-b border-border/60 bg-white dark:bg-neutral-900">
         <div className="container-wide py-10">
           <Link
-            href="/"
+            href={localizeHref(locale, "/")}
             className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"
           >
             <ArrowLeft className="h-4 w-4" />

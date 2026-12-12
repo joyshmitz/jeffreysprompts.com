@@ -1,4 +1,5 @@
 import chalk from "chalk";
+import { writeStdout } from "../lib/utils";
 
 const SUPPORTED_SHELLS = ["bash", "zsh", "fish"] as const;
 type SupportedShell = (typeof SUPPORTED_SHELLS)[number];
@@ -22,12 +23,15 @@ const COMMANDS = [
   "suggest",
   "bundles",
   "bundle",
+  "workflows",
+  "workflow",
   "status",
   "refresh",
   "login",
   "logout",
   "whoami",
   "save",
+  "unsave",
   "sync",
   "notes",
   "collections",
@@ -53,21 +57,24 @@ const COMMANDS = [
 ] as const;
 
 const COMMAND_OPTIONS: Record<string, string[]> = {
-  list: ["--category", "--tag", "--mine", "--saved", "--json"],
-  search: ["--limit", "--mine", "--saved", "--all", "--local", "--json"],
+  list: ["--category", "--tag", "--mine", "--saved", "--offline", "--json"],
+  search: ["--limit", "--category", "--tag", "--mine", "--saved", "--all", "--local", "--offline", "--json"],
   show: ["--json", "--raw"],
-  export: ["--format", "--all", "--stdout", "--json"],
-  render: ["--fill", "--context", "--stdin", "--max-context", "--json"],
+  export: ["--format", "--output-dir", "--all", "--bundle", "--workflow", "--inputs", "--fill", "--stdout", "--json"],
+  render: ["--fill", "--context", "--stdin", "--max-context", "--raw", "--json"],
   copy: ["--fill", "--json"],
-  suggest: ["--json", "--limit", "--semantic"],
+  suggest: ["--json", "--limit", "--category", "--tag", "--semantic"],
   bundles: ["--json"],
   bundle: ["--json"],
+  workflows: ["--json"],
+  workflow: ["--inputs", "--fill", "--json"],
   status: ["--json"],
   refresh: ["--json"],
   login: ["--remote", "--timeout", "--json"],
   logout: ["--revoke", "--json"],
-  whoami: ["--json"],
-  save: ["--json"],
+  whoami: ["--verify", "--json"],
+  save: ["--labels", "--clear-labels", "--rating", "--json"],
+  unsave: ["--json"],
   sync: ["--force", "--status", "--json"],
   notes: ["--add", "--delete", "--json"],
   collections: ["--add", "--export", "--format", "--stdout", "--description", "--json"],
@@ -281,7 +288,7 @@ function buildCompletion(shell: SupportedShell): string {
   }
 }
 
-export function completionCommand(options: CompletionOptions, context?: CompletionContext) {
+export async function completionCommand(options: CompletionOptions, context?: CompletionContext) {
   const resolved = normalizeShell(options.shell) ?? detectShell();
 
   if (!resolved) {
@@ -294,7 +301,7 @@ export function completionCommand(options: CompletionOptions, context?: Completi
 
   const generated = tryCacCompletion(resolved, context);
   if (generated) {
-    console.log(generated.trimEnd());
+    await writeStdout(generated.trimEnd() + "\n");
     return;
   }
 
@@ -304,5 +311,5 @@ export function completionCommand(options: CompletionOptions, context?: Completi
     process.exit(1);
   }
 
-  console.log(output.trimEnd());
+  await writeStdout(output.trimEnd() + "\n");
 }

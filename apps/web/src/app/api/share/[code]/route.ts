@@ -1,15 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getPrompt } from "@jeffreysprompts/core/prompts";
-import { getBundle } from "@jeffreysprompts/core/prompts/bundles";
-import { getWorkflow } from "@jeffreysprompts/core/prompts/workflows";
+import { resolveShareContent } from "@/lib/share-links/share-content";
 import {
   getShareLinkByCode,
   recordShareLinkView,
   revokeShareLink,
   updateShareLinkSettings,
+  ShareLinkStoreUnavailableError,
   type ShareLink,
 } from "@/lib/share-links/share-link-store";
+import { withShareLinkStore } from "@/lib/share-links/share-link-http";
 import { getUserIdFromRequest } from "@/lib/user-id";
+import { checkCommunityWriteAccess } from "@/lib/moderation/moderation-http";
 import { createRateLimiter, getTrustedClientIp } from "@/lib/rate-limit";
 
 const MAX_PASSWORD_LENGTH = 64;
@@ -30,6 +31,7 @@ const shareLookupLimiter = createRateLimiter({
 async function checkRateLimit(request: NextRequest): Promise<NextResponse | null> {
   const clientIp = getTrustedClientIp(request);
   const result = await shareLookupLimiter.check(clientIp);
+  if (result.backendUnavailable) throw new ShareLinkStoreUnavailableError();
 
   if (!result.allowed) {
     return NextResponse.json(
@@ -48,13 +50,6 @@ function isOwner(link: ShareLink, userId: string | null): boolean {
   if (!userId) return false;
   if (!link.userId) return false;
   return link.userId === userId;
-}
-
-function resolveContent(contentType: string, contentId: string): unknown | null {
-  if (contentType === "prompt") return getPrompt(contentId) ?? null;
-  if (contentType === "bundle") return getBundle(contentId) ?? null;
-  if (contentType === "workflow") return getWorkflow(contentId) ?? null;
-  return null;
 }
 
 function isExpired(expiresAt?: string | null): boolean {
@@ -94,7 +89,7 @@ function parseExpiresAt(
  *   make enumeration impractical. For high-security use cases, consider
  *   using password protection.
  */
-export async function GET(
+export const GET = withShareLinkStore(async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ code: string }> }
 ) {
@@ -103,34 +98,47 @@ export async function GET(
   if (rateLimitResponse) return rateLimitResponse;
 
   const { code: rawCode } = await params;
-  const code = rawCode?.trim();
+  const code = typeof rawCode === "string" ? rawCode.trim() : "";
   if (!code) {
     return NextResponse.json({ error: "Missing share code." }, { status: 400 });
   }
 
-  const link = getShareLinkByCode(code);
+  const link = await getShareLinkByCode(code);
   if (!link || !link.isActive) {
     return NextResponse.json({ error: "Share link not found." }, { status: 404 });
   }
 
   if (isExpired(link.expiresAt)) {
-    return NextResponse.json({ error: "Share link expired." }, { status: 410 });
+    return NextResponse.json(
+      {
+        error: "Share link expired.",
+        expiresAt: link.expiresAt,
+      },
+      { status: 410 }
+    );
   }
 
   if (link.passwordHash) {
     return NextResponse.json({ requiresPassword: true }, { status: 401 });
   }
 
-  const content = resolveContent(link.contentType, link.contentId);
+  const content = resolveShareContent(link);
   if (!content) {
     return NextResponse.json({ error: "Shared content not found." }, { status: 404 });
   }
 
-  recordShareLinkView({
-    linkId: link.id,
+  const viewed = await recordShareLinkView({
+    code,
+    expectedPasswordHash: link.passwordHash ?? null,
     ip: getTrustedClientIp(request),
     userAgent: request.headers.get("user-agent"),
   });
+  if (!viewed) {
+    return NextResponse.json(
+      { error: "Share link changed. Please reload and try again." },
+      { status: 409 }
+    );
+  }
 
   return NextResponse.json(
     {
@@ -138,38 +146,35 @@ export async function GET(
         code: link.linkCode,
         contentType: link.contentType,
         contentId: link.contentId,
-        viewCount: link.viewCount,
-        expiresAt: link.expiresAt,
+        viewCount: viewed.viewCount,
+        expiresAt: viewed.expiresAt,
         createdAt: link.createdAt,
       },
       content,
-    },
-    {
-      headers: {
-        // Public share links - short cache since view count updates
-        "Cache-Control": "public, s-maxage=30, stale-while-revalidate=60",
-      },
     }
   );
-}
+});
 
-export async function PUT(
+export const PUT = withShareLinkStore(async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ code: string }> }
 ) {
+  const rateLimitResponse = await checkRateLimit(request);
+  if (rateLimitResponse) return rateLimitResponse;
+
   const { code: rawCode } = await params;
-  const code = rawCode?.trim();
+  const code = typeof rawCode === "string" ? rawCode.trim() : "";
   if (!code) {
     return NextResponse.json({ error: "Missing share code." }, { status: 400 });
   }
 
-  const existing = getShareLinkByCode(code);
+  const existing = await getShareLinkByCode(code);
   if (!existing || !existing.isActive) {
     return NextResponse.json({ error: "Share link not found." }, { status: 404 });
   }
 
   const userId = getUserIdFromRequest(request);
-  if (!isOwner(existing, userId)) {
+  if (!userId || !isOwner(existing, userId)) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 403 });
   }
 
@@ -177,6 +182,9 @@ export async function PUT(
   try {
     payload = await request.json();
   } catch {
+    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
@@ -212,8 +220,12 @@ export async function PUT(
     );
   }
 
-  const updated = updateShareLinkSettings({
+  const moderationResponse = await checkCommunityWriteAccess(userId);
+  if (moderationResponse) return moderationResponse;
+
+  const updated = await updateShareLinkSettings({
     code,
+    userId,
     password: password === "" ? null : password,
     expiresAt: parsedExpiresAt === undefined ? undefined : parsedExpiresAt,
   });
@@ -233,29 +245,32 @@ export async function PUT(
       isActive: updated.isActive,
     },
   });
-}
+});
 
-export async function DELETE(
+export const DELETE = withShareLinkStore(async function DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ code: string }> }
 ) {
+  const rateLimitResponse = await checkRateLimit(request);
+  if (rateLimitResponse) return rateLimitResponse;
+
   const { code: rawCode } = await params;
-  const code = rawCode?.trim();
+  const code = typeof rawCode === "string" ? rawCode.trim() : "";
   if (!code) {
     return NextResponse.json({ error: "Missing share code." }, { status: 400 });
   }
 
-  const existing = getShareLinkByCode(code);
+  const existing = await getShareLinkByCode(code);
   if (!existing || !existing.isActive) {
     return NextResponse.json({ error: "Share link not found." }, { status: 404 });
   }
 
   const userId = getUserIdFromRequest(request);
-  if (!isOwner(existing, userId)) {
+  if (!userId || !isOwner(existing, userId)) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 403 });
   }
 
-  const revoked = revokeShareLink(code);
+  const revoked = await revokeShareLink(code, userId);
   if (!revoked) {
     return NextResponse.json({ error: "Share link not found." }, { status: 404 });
   }
@@ -267,4 +282,4 @@ export async function DELETE(
       isActive: revoked.isActive,
     },
   });
-}
+});

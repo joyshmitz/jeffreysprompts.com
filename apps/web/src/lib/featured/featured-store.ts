@@ -2,14 +2,15 @@
  * Featured Content Store
  *
  * Manages staff picks, featured content, and spotlight items.
- * Uses an in-memory store following the existing pattern from report-store.ts.
+ * Shared, client-safe catalog operations. Server routes use featured-repository
+ * to persist these operations; the default store is for local development.
  */
 
 export type FeatureType = "staff_pick" | "featured" | "spotlight";
 export type ResourceType = "prompt" | "bundle" | "workflow" | "collection" | "profile";
 
 export const FEATURE_TYPES = [
-  { value: "staff_pick", label: "Staff Pick", description: "Hand-picked by our team" },
+  { value: "staff_pick", label: "Staff Pick", description: "Hand-picked by Jeff" },
   { value: "featured", label: "Featured", description: "Highlighted content" },
   { value: "spotlight", label: "Spotlight", description: "Special spotlight feature" },
 ] as const;
@@ -58,13 +59,33 @@ export interface FeaturedContent {
   isActive: boolean;
 }
 
-interface FeaturedStore {
+export interface FeaturedStore {
   items: Map<string, FeaturedContent>;
-  byResourceKey: Map<string, string>;
+  byResourceKey: Map<string, Set<string>>;
   order: string[];
 }
 
 const STORE_KEY = "__jfp_featured_content_store__";
+
+export class FeaturedContentConflictError extends Error {
+  constructor(featureType: FeatureType) {
+    super(`Resource is already featured as ${featureType} during this time window`);
+    this.name = "FeaturedContentConflictError";
+  }
+}
+
+export function createFeaturedStore(items: FeaturedContent[] = []): FeaturedStore {
+  const store: FeaturedStore = { items: new Map(), byResourceKey: new Map(), order: [] };
+  for (const item of items) {
+    store.items.set(item.id, structuredClone(item));
+    store.order.push(item.id);
+    const key = makeResourceKey(item.resourceType, item.resourceId);
+    const ids = store.byResourceKey.get(key) ?? new Set<string>();
+    ids.add(item.id);
+    store.byResourceKey.set(key, ids);
+  }
+  return store;
+}
 
 function getStore(): FeaturedStore {
   const globalStore = globalThis as typeof globalThis & {
@@ -72,14 +93,26 @@ function getStore(): FeaturedStore {
   };
 
   if (!globalStore[STORE_KEY]) {
-    globalStore[STORE_KEY] = {
-      items: new Map(),
-      byResourceKey: new Map(),
-      order: [],
-    };
+    globalStore[STORE_KEY] = createFeaturedStore();
   }
 
   return globalStore[STORE_KEY];
+}
+
+/** Commit a local development mutation only after its validation succeeds. */
+export function transactFeaturedStore<T>(operation: (store: FeaturedStore) => T): T {
+  const current = getStore();
+  const next = createFeaturedStore(current.order.map(id => {
+    const item = current.items.get(id);
+    if (!item) throw new Error("Invalid local featured store");
+    return item;
+  }));
+  const result = operation(next);
+  // Keep the shared store object stable for direct development consumers.
+  current.items = next.items;
+  current.byResourceKey = next.byResourceKey;
+  current.order = next.order;
+  return result;
 }
 
 function makeResourceKey(resourceType: ResourceType, resourceId: string): string {
@@ -131,6 +164,20 @@ function isCurrentlyActive(item: FeaturedContent): boolean {
   return isWithinTimeWindow(item);
 }
 
+function assertAvailableSchedule(store: FeaturedStore, candidate: FeaturedContent): void {
+  if (!candidate.isActive) return;
+  const start = Date.parse(candidate.startAt);
+  const end = candidate.endAt ? Date.parse(candidate.endAt) : Infinity;
+  for (const item of store.items.values()) {
+    if (item.id === candidate.id || !item.isActive || item.resourceType !== candidate.resourceType ||
+        item.resourceId !== candidate.resourceId || item.featureType !== candidate.featureType) continue;
+    const otherEnd = item.endAt ? Date.parse(item.endAt) : Infinity;
+    if (start <= otherEnd && Date.parse(item.startAt) <= end) {
+      throw new FeaturedContentConflictError(candidate.featureType);
+    }
+  }
+}
+
 export function createFeaturedContent(input: {
   resourceType: ResourceType;
   resourceId: string;
@@ -143,21 +190,9 @@ export function createFeaturedContent(input: {
   startAt?: string | null;
   endAt?: string | null;
   featuredBy: string;
-}): FeaturedContent {
-  const store = getStore();
+}, store: FeaturedStore = getStore()): FeaturedContent {
   const now = new Date().toISOString();
   const resourceKey = makeResourceKey(input.resourceType, input.resourceId);
-
-  // Check if already featured with same type.
-  // We must scan active items, because a single resource can have multiple active feature types.
-  const existingSameType = listActiveItemsForResource(
-    store,
-    input.resourceType,
-    input.resourceId
-  ).find((item) => item.featureType === input.featureType);
-  if (existingSameType) {
-    throw new Error(`Resource is already featured as ${input.featureType}`);
-  }
 
   const item: FeaturedContent = {
     id: crypto.randomUUID(),
@@ -176,42 +211,51 @@ export function createFeaturedContent(input: {
     isActive: true,
   };
 
+  // Include scheduled entries: checking only today's active picks permits two
+  // independent editors to schedule duplicates that become active later.
+  assertAvailableSchedule(store, item);
   store.items.set(item.id, item);
-  store.byResourceKey.set(resourceKey, item.id);
+  let resourceSet = store.byResourceKey.get(resourceKey);
+  if (!resourceSet) {
+    resourceSet = new Set();
+    store.byResourceKey.set(resourceKey, resourceSet);
+  }
+  resourceSet.add(item.id);
   touchItem(store, item.id);
   return item;
 }
 
-export function getFeaturedContent(id: string): FeaturedContent | null {
-  const store = getStore();
+export function getFeaturedContent(id: string, store: FeaturedStore = getStore()): FeaturedContent | null {
   return store.items.get(id) ?? null;
 }
 
 export function getFeaturedByResource(
   resourceType: ResourceType,
-  resourceId: string
+  resourceId: string,
+  store: FeaturedStore = getStore()
 ): FeaturedContent | null {
-  const store = getStore();
   const resourceKey = makeResourceKey(resourceType, resourceId);
-  const mappedItemId = store.byResourceKey.get(resourceKey);
-  if (mappedItemId) {
-    const mappedItem = store.items.get(mappedItemId);
-    if (
-      mappedItem &&
-      mappedItem.resourceType === resourceType &&
-      mappedItem.resourceId === resourceId &&
-      isCurrentlyActive(mappedItem)
-    ) {
-      return mappedItem;
+  const mappedIds = store.byResourceKey.get(resourceKey);
+  if (mappedIds) {
+    // Check cached IDs for an active item
+    for (const mappedItemId of mappedIds) {
+      const mappedItem = store.items.get(mappedItemId);
+      if (
+        mappedItem &&
+        mappedItem.resourceType === resourceType &&
+        mappedItem.resourceId === resourceId &&
+        isCurrentlyActive(mappedItem)
+      ) {
+        return mappedItem;
+      }
     }
   }
 
   // Heal stale/missing key map by deriving the best active item.
   const activeItems = listActiveItemsForResource(store, resourceType, resourceId);
-  const best = activeItems[0] ?? null;
-  if (best) {
-    store.byResourceKey.set(resourceKey, best.id);
-    return best;
+  if (activeItems.length > 0) {
+    store.byResourceKey.set(resourceKey, new Set(activeItems.map((i) => i.id)));
+    return activeItems[0];
   }
 
   store.byResourceKey.delete(resourceKey);
@@ -226,8 +270,7 @@ export function listFeaturedContent(filters?: {
   includeExpired?: boolean;
   limit?: number;
   page?: number;
-}): FeaturedContent[] {
-  const store = getStore();
+}, store: FeaturedStore = getStore()): FeaturedContent[] {
   const limit = filters?.limit ?? 50;
   const page = Math.max(1, filters?.page ?? 1);
 
@@ -260,26 +303,26 @@ export function getActiveStaffPicks(options?: {
   resourceType?: ResourceType;
   category?: string;
   limit?: number;
-}): FeaturedContent[] {
+}, store: FeaturedStore = getStore()): FeaturedContent[] {
   return listFeaturedContent({
     featureType: "staff_pick",
     resourceType: options?.resourceType ?? "all",
     category: options?.category ?? null,
     limit: options?.limit ?? 10,
-  });
+  }, store);
 }
 
 export function getActiveFeatured(options?: {
   resourceType?: ResourceType;
   category?: string;
   limit?: number;
-}): FeaturedContent[] {
+}, store: FeaturedStore = getStore()): FeaturedContent[] {
   return listFeaturedContent({
     featureType: "featured",
     resourceType: options?.resourceType ?? "all",
     category: options?.category ?? null,
     limit: options?.limit ?? 10,
-  });
+  }, store);
 }
 
 export function updateFeaturedContent(input: {
@@ -288,23 +331,23 @@ export function updateFeaturedContent(input: {
   headline?: string | null;
   description?: string | null;
   endAt?: string | null;
-}): FeaturedContent | null {
-  const store = getStore();
-  const item = store.items.get(input.id);
-  if (!item) return null;
+}, store: FeaturedStore = getStore()): FeaturedContent | null {
+  const previous = store.items.get(input.id);
+  if (!previous) return null;
+  const item = { ...previous };
 
   if (input.position !== undefined) item.position = input.position;
   if (input.headline !== undefined) item.headline = input.headline;
   if (input.description !== undefined) item.description = input.description;
   if (input.endAt !== undefined) item.endAt = input.endAt;
 
+  assertAvailableSchedule(store, item);
   store.items.set(item.id, item);
   touchItem(store, item.id);
   return item;
 }
 
-export function removeFeaturedContent(id: string): FeaturedContent | null {
-  const store = getStore();
+export function removeFeaturedContent(id: string, store: FeaturedStore = getStore()): FeaturedContent | null {
   const item = store.items.get(id);
   if (!item) return null;
 
@@ -312,15 +355,10 @@ export function removeFeaturedContent(id: string): FeaturedContent | null {
   store.items.set(item.id, item);
 
   const resourceKey = makeResourceKey(item.resourceType, item.resourceId);
-  if (store.byResourceKey.get(resourceKey) === item.id) {
-    const replacement = listActiveItemsForResource(
-      store,
-      item.resourceType,
-      item.resourceId
-    )[0];
-    if (replacement) {
-      store.byResourceKey.set(resourceKey, replacement.id);
-    } else {
+  const resourceSet = store.byResourceKey.get(resourceKey);
+  if (resourceSet) {
+    resourceSet.delete(item.id);
+    if (resourceSet.size === 0) {
       store.byResourceKey.delete(resourceKey);
     }
   }
@@ -328,9 +366,7 @@ export function removeFeaturedContent(id: string): FeaturedContent | null {
   return item;
 }
 
-export function reorderFeaturedContent(ids: string[]): void {
-  const store = getStore();
-
+export function reorderFeaturedContent(ids: string[], store: FeaturedStore = getStore()): void {
   ids.forEach((id, index) => {
     const item = store.items.get(id);
     if (item) {
@@ -340,14 +376,29 @@ export function reorderFeaturedContent(ids: string[]): void {
   });
 }
 
-export function getFeaturedStats(): {
+export function moveFeaturedContent(
+  id: string,
+  direction: "up" | "down",
+  store: FeaturedStore = getStore()
+): FeaturedContent | null {
+  const item = store.items.get(id);
+  if (!item) return null;
+  const group = listFeaturedContent({ featureType: item.featureType, limit: Number.MAX_SAFE_INTEGER }, store);
+  const index = group.findIndex(entry => entry.id === id);
+  if (index < 0) return null;
+  const target = index + (direction === "up" ? -1 : 1);
+  if (target < 0 || target >= group.length) return item;
+  [group[index], group[target]] = [group[target], group[index]];
+  reorderFeaturedContent(group.map(entry => entry.id), store);
+  return store.items.get(id) ?? null;
+}
+
+export function getFeaturedStats(store: FeaturedStore = getStore()): {
   total: number;
   active: number;
   byType: Record<FeatureType, number>;
   byResourceType: Record<ResourceType, number>;
 } {
-  const store = getStore();
-
   const stats = {
     total: store.items.size,
     active: 0,
@@ -378,9 +429,10 @@ export function getFeaturedStats(): {
 
 export function isResourceFeatured(
   resourceType: ResourceType,
-  resourceId: string
+  resourceId: string,
+  store: FeaturedStore = getStore()
 ): { isFeatured: boolean; featureType?: FeatureType } {
-  const featured = getFeaturedByResource(resourceType, resourceId);
+  const featured = getFeaturedByResource(resourceType, resourceId, store);
   if (!featured) return { isFeatured: false };
   return { isFeatured: true, featureType: featured.featureType };
 }

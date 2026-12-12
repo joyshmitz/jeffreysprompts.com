@@ -2,9 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useLocale } from "next-intl";
 import { motion } from "framer-motion";
 import { Sparkles } from "lucide-react";
-import { PromptCard } from "@/components/PromptCard";
+import { PromptCardPure } from "@/components/PromptCard";
+import type { RatingSummary } from "@/lib/ratings/rating-store";
 import {
   getForYouRecommendations,
   type RecommendationResult,
@@ -14,12 +16,14 @@ import {
 import { getOrCreateLocalUserId, listHistory } from "@/lib/history/client";
 import { useBasket } from "@/hooks/use-basket";
 import { useLocalStorage } from "@/hooks/useLocalStorage";
+import { localizeHref } from "@/i18n/config";
 import type { Prompt } from "@jeffreysprompts/core/prompts/types";
 
 interface ForYouPromptsSectionProps {
   prompts: Prompt[];
   onPromptClick: (prompt: Prompt) => void;
   onPromptCopy?: (prompt: Prompt) => void;
+  ratingSummaries?: Record<string, RatingSummary>;
 }
 
 const HISTORY_LIMIT = 20;
@@ -36,7 +40,9 @@ export function ForYouPromptsSection({
   prompts,
   onPromptClick,
   onPromptCopy,
+  ratingSummaries,
 }: ForYouPromptsSectionProps) {
+  const locale = useLocale();
   const [loading, setLoading] = useState(true);
   const [historyIds, setHistoryIds] = useState<string[]>([]);
   const [savedIds, setSavedIds] = useState<string[]>([]);
@@ -45,7 +51,14 @@ export function ForYouPromptsSection({
     PREFERENCES_STORAGE_KEY,
     DEFAULT_PREFERENCES
   );
-  const { items: basketItems } = useBasket();
+  const { items: basketItems, addItem } = useBasket();
+  const basketSet = useMemo(() => new Set(basketItems), [basketItems]);
+  const handleAddToBasket = useCallback(
+    (prompt: Prompt) => {
+      addItem(prompt.id);
+    },
+    [addItem]
+  );
 
   const promptMap = useMemo(() => {
     return new Map(prompts.map((prompt) => [prompt.id, prompt]));
@@ -177,19 +190,19 @@ export function ForYouPromptsSection({
           </div>
           <div className="flex items-center gap-4">
             <Link
-              href="/for-you"
+              href={localizeHref(locale, "/for-you")}
               className="text-sm text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white transition-colors"
             >
               Open feed
             </Link>
             <Link
-              href="/settings/recommendations"
+              href={localizeHref(locale, "/settings/recommendations")}
               className="text-sm text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white transition-colors"
             >
               Tune feed
             </Link>
             <Link
-              href="/history"
+              href={localizeHref(locale, "/history")}
               className="hidden sm:inline text-sm text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white transition-colors"
             >
               View history
@@ -197,23 +210,22 @@ export function ForYouPromptsSection({
           </div>
         </motion.div>
 
-        <div className="lg:hidden -mx-4 px-4 overflow-x-auto scrollbar-hide">
-          <div className="flex gap-4 pb-4" style={{ width: "max-content" }}>
+        <div className="-mx-4 px-4 lg:mx-0 lg:px-0 overflow-x-auto lg:overflow-visible scrollbar-hide">
+          <div className="flex lg:grid lg:grid-cols-3 gap-4 lg:gap-6 pb-4 lg:pb-0 w-max lg:w-auto">
             {recommendations.map((result, index) => (
-              <motion.div
+              <div
                 key={result.prompt.id}
-                initial={{ opacity: 0, x: 20 }}
-                whileInView={{ opacity: 1, x: 0 }}
-                viewport={{ once: true }}
-                transition={{ duration: 0.3, delay: index * 0.05 }}
-                className="w-[300px] flex-shrink-0"
+                className="w-[300px] lg:w-auto flex-shrink-0 lg:flex-shrink"
               >
                 <div className="space-y-2">
-                  <PromptCard
+                  <PromptCardPure
                     prompt={result.prompt}
+                    ratingSummary={ratingSummaries?.[result.prompt.id] ?? null}
+                    inBasket={basketSet.has(result.prompt.id)}
+                    onAddToBasket={handleAddToBasket}
                     index={index}
-                    onClick={() => onPromptClick(result.prompt)}
-                    onCopy={() => onPromptCopy?.(result.prompt)}
+                    onClick={onPromptClick}
+                    onCopy={onPromptCopy}
                   />
                   {result.reasons.length > 0 ? (
                     <p className="text-xs text-neutral-500 dark:text-neutral-400">
@@ -221,35 +233,9 @@ export function ForYouPromptsSection({
                     </p>
                   ) : null}
                 </div>
-              </motion.div>
+              </div>
             ))}
           </div>
-        </div>
-
-        <div className="hidden lg:grid lg:grid-cols-3 gap-6">
-          {recommendations.map((result, index) => (
-            <motion.div
-              key={result.prompt.id}
-              initial={{ opacity: 0, y: 20 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              viewport={{ once: true }}
-              transition={{ duration: 0.3, delay: index * 0.05 }}
-            >
-              <div className="space-y-2">
-                <PromptCard
-                  prompt={result.prompt}
-                  index={index}
-                  onClick={() => onPromptClick(result.prompt)}
-                  onCopy={() => onPromptCopy?.(result.prompt)}
-                />
-                {result.reasons.length > 0 ? (
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                    {result.reasons.slice(0, 2).join(" · ")}
-                  </p>
-                ) : null}
-              </div>
-            </motion.div>
-          ))}
         </div>
       </div>
     </section>

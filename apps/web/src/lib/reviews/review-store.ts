@@ -1,8 +1,8 @@
 /**
  * Review Store
  *
- * In-memory store for written reviews (V2 of Ratings & Reviews).
- * Follows the same patterns as rating-store.ts for consistency.
+ * Browser-safe types, text normalization and local memory backend for reviews.
+ * Server routes use review-repository.ts for shared persistence when configured.
  *
  * Features:
  * - Written reviews with optional text
@@ -63,6 +63,19 @@ export interface ReviewSummary {
   recentReviews: number; // Reviews in last 30 days
 }
 
+export interface ReportedReview extends Review {
+  reportInfo: ReviewReport;
+}
+
+export interface ReviewModerationInput {
+  reviewId: string;
+  action: "restore" | "remove";
+  expectedUpdatedAt: string;
+  expectedReportedAt: string;
+}
+
+export type ReviewModerationResult = "restored" | "removed" | "not_found" | "conflict";
+
 interface ReviewStore {
   reviews: Map<string, Review>;
   votes: Map<string, ReviewVote>;
@@ -73,37 +86,29 @@ interface ReviewStore {
 const STORE_KEY = "__jfp_review_store__";
 const MAX_REVIEW_LENGTH = 2000;
 const MAX_RESPONSE_LENGTH = 1000;
+const MAX_REVIEWS_IN_MEMORY = 50000;
 
 /**
- * Sanitize user input to prevent XSS attacks.
- * This is more comprehensive than just stripping < and >.
+ * Sanitize user input while keeping stored text human-readable.
  *
- * Security approach:
- * 1. Remove all HTML tags and their contents for script/style
- * 2. Escape HTML entities to prevent injection
- * 3. Remove javascript: and data: URLs
- * 4. Remove event handlers (onclick, onerror, etc.)
+ * React already escapes plain strings at render time, so encoding HTML
+ * entities here would leak `&amp;` / `&#x27;` into the UI and edit forms.
+ * The store strips executable markup patterns and returns plain text.
  */
-function sanitizeUserInput(input: string): string {
-  return (
-    input
-      // Remove script and style tags with content
-      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
-      .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "")
-      // Remove all HTML tags
-      .replace(/<[^>]*>/g, "")
-      // Remove javascript: and data: URLs that might be in attributes
-      .replace(/javascript:/gi, "")
-      .replace(/data:/gi, "")
-      // Remove common event handlers patterns
-      .replace(/on\w+\s*=/gi, "")
-      // Encode remaining special characters
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#x27;")
-  );
+export function sanitizeReviewText(input: string): string {
+  let text = input;
+
+  // Remove script and style tags with content
+  text = text.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "");
+  text = text.replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "");
+  // Remove all HTML tags
+  text = text.replace(/<[^>]*>/g, "");
+  // Remove javascript: URLs (only in URL-like contexts, not bare text)
+  text = text.replace(/javascript:/gi, "");
+  // Remove common event handlers patterns
+  text = text.replace(/on\w+\s*=/gi, "");
+
+  return text;
 }
 
 function getStore(): ReviewStore {
@@ -123,7 +128,7 @@ function getStore(): ReviewStore {
   return globalStore[STORE_KEY];
 }
 
-function makeReviewId(contentType: RatingContentType, contentId: string, userId: string): string {
+export function makeReviewId(contentType: RatingContentType, contentId: string, userId: string): string {
   return `review:${contentType}:${contentId}:${userId}`;
 }
 
@@ -131,8 +136,43 @@ function makeVoteKey(reviewId: string, visitorId: string): string {
   return `vote:${reviewId}:${visitorId}`;
 }
 
+function nextReviewTimestamp(previous?: string): string {
+  // Moderation uses this timestamp to reject stale queue actions, including
+  // writes that happen within the same millisecond or after a clock adjustment.
+  const now = Date.now();
+  return new Date(previous ? Math.max(now, Date.parse(previous) + 1) : now).toISOString();
+}
+
 function touchReview(store: ReviewStore, reviewId: string): void {
   store.order = [reviewId, ...store.order.filter((id) => id !== reviewId)];
+}
+
+function evictOldestReviewsIfNeeded(store: ReviewStore): void {
+  if (store.reviews.size <= MAX_REVIEWS_IN_MEMORY) return;
+
+  // store.order is newest first, so pop from the end
+  const numToRemove = Math.ceil(MAX_REVIEWS_IN_MEMORY * 0.1); // remove 10% to amortize
+  for (let i = 0; i < numToRemove; i++) {
+    const oldestId = store.order.pop();
+    if (oldestId) {
+      const review = store.reviews.get(oldestId);
+      if (review) {
+        store.reviews.delete(oldestId);
+        
+        // Clean up votes for this review
+        for (const [key, vote] of store.votes) {
+          if (vote.reviewId === oldestId) {
+            store.votes.delete(key);
+          }
+        }
+
+        // Clean up author response
+        if (review.authorResponse) {
+          store.responses.delete(review.authorResponse.id);
+        }
+      }
+    }
+  }
 }
 
 export function getReviewById(reviewId: string): Review | null {
@@ -217,6 +257,42 @@ export function getReviewSummary(input: {
   };
 }
 
+export function listReportedReviews(input: { limit?: number; offset?: number } = {}): {
+  reviews: ReportedReview[]; total: number; hasMore: boolean;
+} {
+  const limit = Math.max(0, Math.min(100, Math.trunc(input.limit ?? 20)));
+  const offset = Math.max(0, Math.trunc(input.offset ?? 0));
+  const reported = Array.from(getStore().reviews.values())
+    .filter((review): review is ReportedReview => review.reported && review.reportInfo !== null)
+    .sort((a, b) => a.reportInfo.createdAt.localeCompare(b.reportInfo.createdAt));
+  return {
+    reviews: reported.slice(offset, offset + limit),
+    total: reported.length,
+    hasMore: offset + limit < reported.length,
+  };
+}
+
+/** Called only after the server authorizes an operator's moderation action. */
+export function moderateReview(input: ReviewModerationInput): ReviewModerationResult {
+  const store = getStore();
+  const review = store.reviews.get(input.reviewId);
+  if (!review) return "not_found";
+  if (!review.reported || !review.reportInfo ||
+      review.updatedAt !== input.expectedUpdatedAt ||
+      review.reportInfo.createdAt !== input.expectedReportedAt) return "conflict";
+
+  if (input.action === "remove") {
+    deleteReview({ reviewId: review.id, userId: review.userId });
+    return "removed";
+  }
+
+  store.reviews.set(review.id, {
+    ...review, reported: false, reportInfo: null,
+    updatedAt: nextReviewTimestamp(review.updatedAt),
+  });
+  return "restored";
+}
+
 export interface SubmitReviewInput {
   contentType: RatingContentType;
   contentId: string;
@@ -234,16 +310,18 @@ export interface SubmitReviewResult {
 
 export function submitReview(input: SubmitReviewInput): SubmitReviewResult {
   const store = getStore();
-  const now = new Date().toISOString();
+  evictOldestReviewsIfNeeded(store);
+
   const reviewId = makeReviewId(input.contentType, input.contentId, input.userId);
   const existing = store.reviews.get(reviewId);
+  const now = nextReviewTimestamp(existing?.updatedAt);
 
   // Sanitize and truncate content
-  const sanitizedContent = sanitizeUserInput(input.content.trim()).slice(0, MAX_REVIEW_LENGTH);
+  const sanitizedContent = sanitizeReviewText(input.content.trim()).slice(0, MAX_REVIEW_LENGTH);
 
   // Sanitize displayName as well
   const sanitizedDisplayName = input.displayName
-    ? sanitizeUserInput(input.displayName.trim()).slice(0, 50)
+    ? sanitizeReviewText(input.displayName.trim()).slice(0, 50)
     : null;
 
   const review: Review = existing
@@ -324,7 +402,7 @@ export function voteReview(input: {
 
   const voteKey = makeVoteKey(input.reviewId, input.visitorId);
   const existingVote = store.votes.get(voteKey);
-  const now = new Date().toISOString();
+  const now = nextReviewTimestamp(review.updatedAt);
 
   // Remove old vote counts if changing vote
   if (existingVote) {
@@ -378,11 +456,11 @@ export function submitAuthorResponse(input: {
     return null;
   }
 
-  const now = new Date().toISOString();
+  const now = nextReviewTimestamp(review.updatedAt);
   const responseId = `response:${input.reviewId}`;
 
   // Sanitize and truncate content
-  const sanitizedContent = sanitizeUserInput(input.content.trim()).slice(0, MAX_RESPONSE_LENGTH);
+  const sanitizedContent = sanitizeReviewText(input.content.trim()).slice(0, MAX_RESPONSE_LENGTH);
 
   const existing = review.authorResponse;
 
@@ -423,7 +501,7 @@ export function deleteAuthorResponse(input: {
   const responseId = review.authorResponse.id;
   store.responses.delete(responseId);
   review.authorResponse = null;
-  review.updatedAt = new Date().toISOString();
+  review.updatedAt = nextReviewTimestamp(review.updatedAt);
   store.reviews.set(input.reviewId, review);
 
   return true;
@@ -441,7 +519,7 @@ export function reportReview(input: {
     return false;
   }
 
-  const now = new Date().toISOString();
+  const now = nextReviewTimestamp(review.updatedAt);
   review.reported = true;
   review.reportInfo = {
     reporterId: input.reporterId,

@@ -64,3 +64,38 @@ export function validatePrompt(prompt: unknown): z.infer<typeof PromptSchema> {
 export function validatePrompts(prompts: unknown[]): z.infer<typeof PromptSchema>[] {
   return prompts.map(validatePrompt);
 }
+
+/** Shared wire format of workflow builder files and local CLI workflows. */
+export const MAX_WORKFLOW_STEPS = 200;
+export const MAX_WORKFLOW_FILE_BYTES = 256 * 1024;
+export const workflowDefinitionSchema = z.object({
+  id: z.string().min(1).max(100).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+  title: z.string().trim().min(1).max(200),
+  description: z.string().max(2000),
+  steps: z.array(z.object({
+    id: z.string().min(1).max(100),
+    promptId: z.string().min(1).max(200),
+    note: z.string().max(4000),
+  })).min(1).max(MAX_WORKFLOW_STEPS).refine(
+    (steps) => new Set(steps.map((step) => step.id)).size === steps.length,
+    { message: "Workflow step IDs must be unique" }
+  ),
+  whenToUse: z.array(z.string().max(1000)).max(20),
+});
+
+/** Produce editable JSON that the builder and CLI can both import. */
+export function serializeWorkflowDefinition(input: unknown): string {
+  const result = workflowDefinitionSchema.safeParse(input);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    throw new Error(`Invalid workflow ${issue.path.join(".") || "definition"}: ${issue.message}`);
+  }
+  const encoder = new TextEncoder();
+  const pretty = JSON.stringify(result.data, null, 2) + "\n";
+  if (encoder.encode(pretty).byteLength <= MAX_WORKFLOW_FILE_BYTES) return pretty;
+  const compact = JSON.stringify(result.data);
+  if (encoder.encode(compact).byteLength > MAX_WORKFLOW_FILE_BYTES) {
+    throw new Error("Workflow JSON must be 256 KiB or smaller.");
+  }
+  return compact;
+}

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, act } from "@testing-library/react";
+import { render, screen, act , fireEvent} from "@testing-library/react";
 import { InstallPrompt } from "./InstallPrompt";
 
 vi.mock("framer-motion", () => ({
@@ -8,7 +8,8 @@ vi.mock("framer-motion", () => ({
       children,
       ...props
     }: React.PropsWithChildren<Record<string, unknown>>) => {
-      const { initial, animate, exit, transition, whileHover, whileTap, ...rest } = props;
+       
+      const { ...rest } = props;
       return <div {...rest}>{children}</div>;
     },
   },
@@ -17,7 +18,8 @@ vi.mock("framer-motion", () => ({
 
 vi.mock("@/hooks/usePWAInstall", () => ({
   usePWAInstall: vi.fn(() => ({
-    isInstallable: true,
+    canPrompt: false,
+      isInstallable: true,
     isInstalled: false,
     isIOS: false,
     promptInstall: vi.fn(),
@@ -31,6 +33,7 @@ describe("InstallPrompt", () => {
     vi.useFakeTimers();
     localStorage.clear();
     vi.mocked(usePWAInstall).mockReturnValue({
+      canPrompt: false,
       isInstallable: true,
       isInstalled: false,
       isIOS: false,
@@ -58,6 +61,7 @@ describe("InstallPrompt", () => {
 
   it("does not show if already installed", () => {
     vi.mocked(usePWAInstall).mockReturnValue({
+      canPrompt: false,
       isInstallable: false,
       isInstalled: true,
       isIOS: false,
@@ -78,6 +82,7 @@ describe("InstallPrompt", () => {
 
   it("does not show when not installable and not iOS", () => {
     vi.mocked(usePWAInstall).mockReturnValue({
+      canPrompt: false,
       isInstallable: false,
       isInstalled: false,
       isIOS: false,
@@ -90,6 +95,7 @@ describe("InstallPrompt", () => {
 
   it("shows iOS instructions when iOS and Install clicked", () => {
     vi.mocked(usePWAInstall).mockReturnValue({
+      canPrompt: false,
       isInstallable: false,
       isInstalled: false,
       isIOS: true,

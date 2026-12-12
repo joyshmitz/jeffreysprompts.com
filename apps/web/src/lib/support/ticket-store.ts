@@ -38,12 +38,40 @@ export interface SupportTicket {
   notes: SupportTicketNote[];
 }
 
+export interface CreateSupportTicketInput {
+  name: string;
+  email: string;
+  subject: string;
+  message: string;
+  category: SupportCategory;
+  priority: SupportPriority;
+  status?: SupportStatus;
+  reviewNote?: string;
+}
+
+export interface SupportTicketMutation {
+  ticketNumber: string;
+  actor: SupportMessageAuthor;
+  expectedUpdatedAt?: string;
+  accessToken?: string;
+  status?: SupportStatus;
+  reply?: string;
+  note?: string;
+}
+
+export type SupportTicketMutationResult =
+  | { outcome: "updated"; ticket: SupportTicket }
+  | { outcome: "not_found" | "conflict" | "closed" | "limit" };
+
+export const MAX_TICKET_ENTRIES = 1000;
+
 interface SupportTicketStore {
   tickets: Map<string, SupportTicket>;
   order: string[];
 }
 
 const STORE_KEY = "__jfp_support_ticket_store__";
+export const MAX_TICKETS_IN_MEMORY = 10000;
 
 function getStore(): SupportTicketStore {
   const globalStore = globalThis as typeof globalThis & {
@@ -64,13 +92,25 @@ function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
+function evictOldestTicketsIfNeeded(store: SupportTicketStore): void {
+  if (store.tickets.size <= MAX_TICKETS_IN_MEMORY) return;
+
+  const numToRemove = Math.ceil(MAX_TICKETS_IN_MEMORY * 0.1);
+  for (let i = 0; i < numToRemove; i++) {
+    const oldestId = store.order.pop();
+    if (oldestId) {
+      store.tickets.delete(oldestId);
+    }
+  }
+}
+
 function createTicketNumber(store: SupportTicketStore): string {
   const date = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   let ticketNumber = "";
   let attempts = 0;
 
   while (!ticketNumber || store.tickets.has(ticketNumber)) {
-    const random = Math.floor(1000 + Math.random() * 9000);
+    const random = Math.floor(1000 + (parseInt(crypto.randomUUID().slice(0, 4), 16) % 9000));
     ticketNumber = `SUP-${date}-${random}`;
     attempts += 1;
     if (attempts > 10) {
@@ -89,16 +129,9 @@ function touchTicket(store: SupportTicketStore, ticketNumber: string) {
   store.order = [ticketNumber, ...store.order.filter((id) => id !== ticketNumber)];
 }
 
-export function createSupportTicket(input: {
-  name: string;
-  email: string;
-  subject: string;
-  message: string;
-  category: SupportCategory;
-  priority: SupportPriority;
-  status?: SupportStatus;
-}): SupportTicket {
+export function createSupportTicket(input: CreateSupportTicketInput): SupportTicket {
   const store = getStore();
+
   const now = new Date().toISOString();
   const ticketNumber = createTicketNumber(store);
 
@@ -123,12 +156,43 @@ export function createSupportTicket(input: {
         createdAt: now,
       },
     ],
-    notes: [],
+    notes: input.reviewNote ? [{
+      id: crypto.randomUUID(), author: "support", body: input.reviewNote, createdAt: now,
+    }] : [],
   };
 
   store.tickets.set(ticketNumber, ticket);
   touchTicket(store, ticketNumber);
+  evictOldestTicketsIfNeeded(store);
   return ticket;
+}
+
+/** Apply a complete ticket edit together; mirror the persistent transaction. */
+export function mutateSupportTicket(input: SupportTicketMutation): SupportTicketMutationResult {
+  const store = getStore();
+  const ticket = getSupportTicket(input.ticketNumber);
+  if (!ticket || (input.actor === "user" && input.accessToken !== ticket.accessToken)) {
+    return { outcome: "not_found" };
+  }
+  if (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== ticket.updatedAt) {
+    return { outcome: "conflict" };
+  }
+  if (input.actor === "user" && ticket.status === "closed") return { outcome: "closed" };
+  if ((input.reply && ticket.messages.length >= MAX_TICKET_ENTRIES) ||
+      (input.note && ticket.notes.length >= MAX_TICKET_ENTRIES)) return { outcome: "limit" };
+
+  const now = new Date(Math.max(Date.now(), Date.parse(ticket.updatedAt) + 1)).toISOString();
+  if (input.reply) {
+    ticket.messages.push({ id: crypto.randomUUID(), author: input.actor, body: input.reply, createdAt: now });
+    ticket.status = input.actor === "support" ? "pending" : "open";
+  }
+  if (input.note) {
+    ticket.notes.push({ id: crypto.randomUUID(), author: "support", body: input.note, createdAt: now });
+  }
+  if (input.actor === "support" && input.status !== undefined) ticket.status = input.status;
+  ticket.updatedAt = now;
+  touchTicket(store, ticket.ticketNumber);
+  return { outcome: "updated", ticket: structuredClone(ticket) };
 }
 
 export function listSupportTickets(filters?: {

@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
-import { getReviewById, voteReview, getVote } from "@/lib/reviews/review-store";
+import { getReviewById, voteReview, getVote } from "@/lib/reviews/review-repository";
+import { reviewRateLimitResponse, withReviewStore } from "@/lib/reviews/review-http";
 import { getOrCreateUserId, getUserIdFromRequest } from "@/lib/user-id";
-import { createRateLimiter } from "@/lib/rate-limit";
+import { checkCommunityWriteAccess } from "@/lib/moderation/moderation-http";
+import { createRateLimiter, getTrustedClientIp } from "@/lib/rate-limit";
 
 const reviewVoteRateLimiter = createRateLimiter({
   name: "review-vote",
@@ -19,7 +21,7 @@ interface RouteParams {
  *
  * Returns the current user's vote on a review
  */
-export async function GET(request: NextRequest, context: RouteParams) {
+export const GET = withReviewStore(async function GET(request: NextRequest, context: RouteParams) {
   const { id: reviewId } = await context.params;
   const userId = getUserIdFromRequest(request);
 
@@ -27,19 +29,19 @@ export async function GET(request: NextRequest, context: RouteParams) {
     return NextResponse.json({ error: "Review ID is required." }, { status: 400 });
   }
 
-  const review = getReviewById(reviewId);
+  const review = await getReviewById(reviewId);
 
   if (!review) {
     return NextResponse.json({ error: "Review not found." }, { status: 404 });
   }
 
-  const vote = userId ? getVote({ reviewId, visitorId: userId }) : null;
+  const vote = userId ? await getVote({ reviewId, visitorId: userId }) : null;
 
   return NextResponse.json({
     reviewId,
     vote: vote ? { isHelpful: vote.isHelpful } : null,
   });
-}
+});
 
 /**
  * POST /api/reviews/[id]/vote
@@ -49,14 +51,22 @@ export async function GET(request: NextRequest, context: RouteParams) {
  * Body:
  * - isHelpful: boolean
  */
-export async function POST(request: NextRequest, context: RouteParams) {
+export const POST = withReviewStore(async function POST(request: NextRequest, context: RouteParams) {
+  // Admit the IP before issuing identities or allocating per-user buckets.
+  // Otherwise rejected cookie resets can evict this IP's active local quota.
+  const ipLimitResponse = reviewRateLimitResponse(
+    await reviewVoteRateLimiter.check(`ip:${getTrustedClientIp(request)}`),
+    "Too many vote requests. Please try again later."
+  );
+  if (ipLimitResponse) return ipLimitResponse;
+
   const { id: reviewId } = await context.params;
 
   if (!reviewId) {
     return NextResponse.json({ error: "Review ID is required." }, { status: 400 });
   }
 
-  const review = getReviewById(reviewId);
+  const review = await getReviewById(reviewId);
 
   if (!review) {
     return NextResponse.json({ error: "Review not found." }, { status: 404 });
@@ -79,21 +89,15 @@ export async function POST(request: NextRequest, context: RouteParams) {
 
   const { userId, cookie } = getOrCreateUserId(request);
 
-  const voteRateLimit = await reviewVoteRateLimiter.check(`user:${userId}`);
-  if (!voteRateLimit.allowed) {
-    const response = NextResponse.json(
-      { error: "Too many vote requests. Please try again later." },
-      {
-        status: 429,
-        headers: {
-          "Retry-After": String(voteRateLimit.retryAfterSeconds),
-        },
-      }
-    );
+  const userLimitResponse = reviewRateLimitResponse(
+    await reviewVoteRateLimiter.check(`user:${userId}`),
+    "Too many vote requests. Please try again later."
+  );
+  if (userLimitResponse) {
     if (cookie) {
-      response.cookies.set(cookie.name, cookie.value, cookie.options);
+      userLimitResponse.cookies.set(cookie.name, cookie.value, cookie.options);
     }
-    return response;
+    return userLimitResponse;
   }
 
   // Prevent self-voting
@@ -101,14 +105,17 @@ export async function POST(request: NextRequest, context: RouteParams) {
     return NextResponse.json({ error: "You cannot vote on your own review." }, { status: 400 });
   }
 
-  const result = voteReview({
+  const moderationResponse = await checkCommunityWriteAccess(userId);
+  if (moderationResponse) return moderationResponse;
+
+  const result = await voteReview({
     reviewId,
     visitorId: userId,
     isHelpful: payload.isHelpful,
   });
 
   if (!result) {
-    return NextResponse.json({ error: "Failed to submit vote." }, { status: 500 });
+    return NextResponse.json({ error: "Review changed. Please reload and try again." }, { status: 409 });
   }
 
   const response = NextResponse.json({
@@ -122,4 +129,4 @@ export async function POST(request: NextRequest, context: RouteParams) {
   }
 
   return response;
-}
+});

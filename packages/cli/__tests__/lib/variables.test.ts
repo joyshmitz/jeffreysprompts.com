@@ -5,13 +5,14 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import {
   parseVariables,
   readFileVariable,
   processVariableValue,
+  truncateUtf8,
   MAX_FILE_VAR_SIZE,
 } from "../../src/lib/variables";
 import type { PromptVariable } from "@jeffreysprompts/core/prompts/types";
@@ -23,11 +24,7 @@ import type { PromptVariable } from "@jeffreysprompts/core/prompts/types";
 let TEST_DIR: string;
 
 beforeEach(() => {
-  TEST_DIR = join(
-    tmpdir(),
-    "jfp-var-test-" + Date.now() + "-" + Math.random().toString(36).slice(2)
-  );
-  mkdirSync(TEST_DIR, { recursive: true });
+  TEST_DIR = mkdtempSync(join(tmpdir(), "jfp-var-test-"));
 });
 
 afterEach(() => {
@@ -74,9 +71,7 @@ describe("parseVariables", () => {
       "idea-wizard",
       "--MY_VAR=test",
     ]);
-    expect(result).toEqual({ json: undefined, MY_VAR: "test" });
-    // Actually --json doesn't match because it doesn't have =
-    // Let me re-check the implementation
+    expect(result).toEqual({ MY_VAR: "test" });
   });
 
   it("ignores flags without = sign", () => {
@@ -99,14 +94,14 @@ describe("parseVariables", () => {
     expect(result).toEqual({ myVar: "value" });
   });
 
-  it("rejects names starting with underscore", () => {
+  it("parses names starting with underscore", () => {
     const result = parseVariables(["--_HIDDEN=value"]);
-    expect(result).toEqual({});
+    expect(result).toEqual({ _HIDDEN: "value" });
   });
 
-  it("rejects names starting with number", () => {
+  it("parses names starting with number", () => {
     const result = parseVariables(["--1BAD=value"]);
-    expect(result).toEqual({});
+    expect(result).toEqual({ "1BAD": "value" });
   });
 
   it("returns empty object for empty args", () => {
@@ -116,6 +111,18 @@ describe("parseVariables", () => {
   it("handles values with spaces", () => {
     const result = parseVariables(["--TITLE=My Great Project"]);
     expect(result).toEqual({ TITLE: "My Great Project" });
+  });
+
+  it("preserves multiline values and stops at the option terminator", () => {
+    expect(parseVariables(["--TEXT=one\ntwo=three", "--", "--IGNORED=value"]))
+      .toEqual({ TEXT: "one\ntwo=three" });
+  });
+
+  it("keeps prototype-like names as ordinary own values", () => {
+    const variables = parseVariables(["--__proto__=literal", "--constructor=constructor-value"]);
+    expect(Object.hasOwn(variables, "__proto__")).toBe(true);
+    expect(variables.__proto__).toBe("literal");
+    expect(variables.constructor).toBe("constructor-value");
   });
 });
 
@@ -181,6 +188,13 @@ describe("readFileVariable", () => {
     expect(result).toBe("small file");
   });
 
+  it("does not split UTF-8 or delete genuine replacement characters when truncating", () => {
+    const filePath = join(TEST_DIR, "unicode-boundary.txt");
+    const prefix = "�" + "a".repeat(MAX_FILE_VAR_SIZE - 5);
+    writeFileSync(filePath, prefix + "🚀end");
+    expect(readFileVariable(filePath, "FILE").split("\n\n[File truncated")[0]).toBe(prefix);
+  });
+
   it("includes variable name in error messages", () => {
     try {
       readFileVariable(join(TEST_DIR, "nope.txt"), "MY_FILE");
@@ -188,6 +202,13 @@ describe("readFileVariable", () => {
     } catch (e) {
       expect((e as Error).message).toContain("MY_FILE");
     }
+  });
+});
+
+describe("truncateUtf8", () => {
+  it("preserves complete code points within a byte budget", () => {
+    expect(truncateUtf8(Buffer.from("a🚀z"), 4)).toEqual({ text: "a", bytes: 1, truncated: true });
+    expect(truncateUtf8(Buffer.from("a🚀"), 5)).toEqual({ text: "a🚀", bytes: 5, truncated: false });
   });
 });
 

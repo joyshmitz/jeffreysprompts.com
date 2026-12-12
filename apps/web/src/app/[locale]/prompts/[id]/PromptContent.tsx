@@ -11,6 +11,7 @@
 
 import { useState, useCallback, useMemo, useEffect, useRef } from "react";
 import Link from "next/link";
+import { useLocale } from "next-intl";
 import {
   Copy,
   Check,
@@ -30,11 +31,14 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { PromptTextInput } from "@/components/PromptTextInput";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useToast } from "@/components/ui/toast";
 import { ReportDialog } from "@/components/reporting/ReportDialog";
 import { ShareDialog, type ShareLink } from "@/components/sharing/ShareDialog";
 import { useLocalStorage } from "@/hooks/useLocalStorage";
+import { useRegistry } from "@/contexts/registry-context";
 import { RelatedPrompts } from "@/components/RelatedPrompts";
 import { ChangelogAccordion } from "@/components/ChangelogAccordion";
 import { ReviewList } from "@/components/reviews";
@@ -43,23 +47,84 @@ import { trackHistoryView } from "@/lib/history/client";
 import type { RatingSummary, RatingValue } from "@/lib/ratings/rating-store";
 import {
   renderPrompt,
-  extractVariables,
-  formatVariableName,
+  getPromptVariables,
   getVariablePlaceholder,
+  validatePromptVariables,
 } from "@jeffreysprompts/core/template";
-import { copyToClipboard } from "@/lib/clipboard";
-import type { Prompt, PromptVariable } from "@jeffreysprompts/core/prompts/types";
+import { copyToClipboard, copyTextPromiseToClipboard } from "@/lib/clipboard";
+import { exportPrompt, type PromptExportFormat } from "@/lib/prompt-export";
+import { validatePromptDraftSize } from "@/lib/export-request";
+import { localizeHref } from "@/i18n/config";
+import { getCuratedAuthorUsername } from "@/lib/username";
+import type { Prompt } from "@jeffreysprompts/core/prompts/types";
 
 interface PromptContentProps {
-  prompt: Prompt;
+  prompt?: Prompt;
+  promptId?: string;
 }
 
 type VariableValues = Record<string, string>;
 
-export function PromptContent({ prompt }: PromptContentProps) {
+interface ExistingShareResponse {
+  links?: Array<{
+    code: string;
+    contentType: "prompt" | "bundle" | "workflow" | "collection";
+    contentId: string;
+    viewCount: number;
+    isPasswordProtected: boolean;
+    isActive: boolean;
+    expiresAt: string | null;
+    createdAt: string;
+    url: string;
+  }>;
+}
+
+export function PromptContent({ prompt: initialPrompt, promptId = initialPrompt?.id ?? "" }: PromptContentProps) {
+  const { promptsMap, source, initialized } = useRegistry();
+  const locale = useLocale();
+  const prompt = source === "embedded"
+    ? initialPrompt ?? promptsMap.get(promptId)
+    : promptsMap.get(promptId);
+
+  if (!prompt) {
+    return (
+      <div className="mx-auto max-w-4xl space-y-4 px-4 py-16">
+        <p role="status" className="text-muted-foreground">
+          {initialized ? "This prompt is unavailable in the current catalog." : "Loading prompt…"}
+        </p>
+        <Link href={localizeHref(locale, "/")} className="inline-flex items-center gap-2 underline underline-offset-4">
+          <ArrowLeft className="h-4 w-4" />
+          Browse prompts
+        </Link>
+      </div>
+    );
+  }
+
+  return <PromptDetails key={prompt.id} prompt={prompt} />;
+}
+
+function PromptDetails({ prompt }: { prompt: Prompt }) {
+  const locale = useLocale();
+  const authorUsername = getCuratedAuthorUsername(prompt);
   const { success, error } = useToast();
   const [copied, setCopied] = useState(false);
-  const [context, setContext] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [contextDraft, setContextDraft] = useState<{ promptId: string; value: string } | null>(null);
+  const context = contextDraft?.promptId === prompt.id ? contextDraft.value : "";
+  const setContext = useCallback((value: string) => {
+    setContextDraft({ promptId: prompt.id, value });
+  }, [prompt.id]);
+  const [readingFields, setReadingFields] = useState<ReadonlySet<string>>(() => new Set());
+  const handleFileReadState = useCallback((field: string, reading: boolean) => {
+    setReadingFields((current) => {
+      if (current.has(field) === reading) return current;
+      const next = new Set(current);
+      if (reading) next.add(field);
+      else next.delete(field);
+      return next;
+    });
+  }, []);
+  const readingFiles = readingFields.size > 0;
   const [ratingSummary, setRatingSummary] = useState<RatingSummary | null>(null);
   const [userRating, setUserRating] = useState<RatingValue | null>(null);
   const [ratingBusy, setRatingBusy] = useState(false);
@@ -73,22 +138,7 @@ export function PromptContent({ prompt }: PromptContentProps) {
     {}
   );
 
-  // Extract variables from content and merge with defined variables
-  const promptVariables = useMemo(() => {
-    const defined = prompt.variables ?? [];
-    const extractedNames = extractVariables(prompt.content);
-    const definedNames = new Set(defined.map((v) => v.name));
-
-    const undefinedVars: PromptVariable[] = extractedNames
-      .filter((name) => !definedNames.has(name))
-      .map((name) => ({
-        name,
-        label: formatVariableName(name),
-        type: "text" as const,
-      }));
-
-    return [...defined, ...undefinedVars];
-  }, [prompt]);
+  const promptVariables = useMemo(() => getPromptVariables(prompt), [prompt]);
 
   // Render the prompt with current variable values
   const renderedContent = useMemo(() => {
@@ -99,29 +149,130 @@ export function PromptContent({ prompt }: PromptContentProps) {
     return content;
   }, [prompt, variableValues, context]);
 
+  const validateDraft = useCallback((format: PromptExportFormat = "md") => {
+    if (readingFiles) return false;
+    try {
+      validatePromptDraftSize(prompt.id, variableValues, context, format);
+    } catch (cause) {
+      error("Prompt is too large", cause instanceof Error ? cause.message : "Shorten the prompt inputs.");
+      return false;
+    }
+    const { missing, invalid } = validatePromptVariables(prompt, variableValues);
+    if (!missing.length && !invalid.length) return true;
+    const labels = missing.map((name) =>
+      prompt.variables?.find((variable) => variable.name === name)?.label ?? name
+    );
+    error("Complete the prompt", [
+      labels.length ? `Required: ${labels.join(", ")}.` : "",
+      ...invalid.map((issue) => issue.message),
+    ].filter(Boolean).join(" "));
+    return false;
+  }, [prompt, variableValues, context, readingFiles, error]);
+
   useEffect(() => {
     trackEvent("prompt_view", { id: prompt.id, source: "prompt_page" });
     trackHistoryView({ resourceType: "prompt", resourceId: prompt.id, source: "prompt_page" });
   }, [prompt.id]);
 
   useEffect(() => {
+    setRatingSummary(null);
+    setUserRating(null);
+
     const params = new URLSearchParams({
       contentType: "prompt",
       contentId: prompt.id,
     });
-    fetch(`/api/ratings?${params.toString()}`, { cache: "no-store" })
-      .then((response) => response.json())
+    const controller = new AbortController();
+    let active = true;
+
+    fetch(`/api/ratings?${params.toString()}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error("Failed to fetch rating");
+        }
+        return response.json();
+      })
       .then((payload) => {
+        if (!active) return;
         if (payload?.summary) {
           setRatingSummary(payload.summary);
         }
         setUserRating(payload?.userRating ?? null);
       })
-      .catch(() => {
+      .catch((err) => {
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
+        if (!active) return;
         setRatingSummary(null);
         setUserRating(null);
       });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [prompt.id]);
+
+  useEffect(() => {
+    setExistingShare(null);
+  }, [prompt.id]);
+
+  useEffect(() => {
+    if (!shareDialogOpen) return;
+
+    const controller = new AbortController();
+
+    const loadExistingShare = async () => {
+      try {
+        const params = new URLSearchParams({ contentType: "prompt", contentId: prompt.id, limit: "100" });
+        const response = await fetch(`/api/share/mine?${params}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          return;
+        }
+
+        const data = (await response.json()) as ExistingShareResponse;
+        const matchingLink = data.links?.find(
+          (link) =>
+            link.isActive &&
+            link.contentType === "prompt" &&
+            link.contentId === prompt.id
+        );
+
+        setExistingShare(
+          matchingLink
+            ? {
+                linkCode: matchingLink.code,
+                url: matchingLink.url,
+                password: null,
+                isPasswordProtected: matchingLink.isPasswordProtected,
+                isActive: matchingLink.isActive,
+                expiresAt: matchingLink.expiresAt,
+                viewCount: matchingLink.viewCount,
+                createdAt: matchingLink.createdAt,
+              }
+            : null
+        );
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
+      }
+    };
+
+    void loadExistingShare();
+
+    return () => {
+      controller.abort();
+    };
+  }, [prompt.id, shareDialogOpen]);
 
   useEffect(() => {
     return () => {
@@ -132,6 +283,7 @@ export function PromptContent({ prompt }: PromptContentProps) {
   }, []);
 
   const handleCopy = useCallback(async () => {
+    if (!validateDraft()) return;
     try {
       const result = await copyToClipboard(renderedContent);
       if (result.success) {
@@ -151,36 +303,34 @@ export function PromptContent({ prompt }: PromptContentProps) {
     } catch {
       error("Failed to copy to clipboard");
     }
-  }, [renderedContent, prompt.id, success, error]);
+  }, [renderedContent, prompt.id, success, error, validateDraft]);
 
   const handleInstall = useCallback(async () => {
-    const baseUrl = typeof window !== "undefined"
-      ? window.location.origin
-      : "https://jeffreysprompts.com";
-    const params = new URLSearchParams({ ids: prompt.id });
-    const url = `${baseUrl}/install.sh?${params.toString()}`;
-    const command = `curl -fsSL "${url}" | bash`;
+    if (exporting || !validateDraft("install")) return;
+    setExporting(true);
     try {
-      const result = await copyToClipboard(command);
+      const result = await copyTextPromiseToClipboard(
+        exportPrompt(prompt, "install", variableValues, context)
+      );
       if (result.success) {
         success("Install command copied - paste in terminal");
         trackEvent("skill_install", { id: prompt.id, source: "prompt_page" });
       } else {
         error("Failed to copy install command");
       }
-    } catch {
-      error("Failed to copy install command");
+    } catch (cause) {
+      error("Install export failed", cause instanceof Error ? cause.message : "Please try again");
+    } finally {
+      setExporting(false);
     }
-  }, [prompt.id, success, error]);
+  }, [prompt, variableValues, context, exporting, validateDraft, success, error]);
 
   const handleDownload = useCallback(async () => {
+    if (exporting || !validateDraft("skill")) return;
+    setExporting(true);
     try {
-      const response = await fetch(`/api/skills/${encodeURIComponent(prompt.id)}`);
-      if (!response.ok) {
-        error("Download failed", "Could not fetch SKILL.md");
-        return;
-      }
-      const blob = await response.blob();
+      const content = await exportPrompt(prompt, "skill", variableValues, context);
+      const blob = new Blob([content], { type: "text/markdown; charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -193,14 +343,16 @@ export function PromptContent({ prompt }: PromptContentProps) {
         if (a.parentNode) {
           a.parentNode.removeChild(a);
         }
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
       success("Downloaded SKILL.md");
       trackEvent("export", { id: prompt.id, format: "skill" });
-    } catch {
-      error("Download failed", "Please try again");
+    } catch (cause) {
+      error("Download failed", cause instanceof Error ? cause.message : "Please try again");
+    } finally {
+      setExporting(false);
     }
-  }, [prompt.id, success, error]);
+  }, [prompt, variableValues, context, exporting, validateDraft, success, error]);
 
   const updateVariable = useCallback(
     (name: string, value: string) => {
@@ -245,7 +397,7 @@ export function PromptContent({ prompt }: PromptContentProps) {
     <div className="container max-w-4xl mx-auto py-8 px-4">
       {/* Back navigation */}
       <Link
-        href="/"
+        href={localizeHref(locale, "/")}
         className="inline-flex items-center gap-2 text-muted-foreground hover:text-foreground mb-6"
       >
         <ArrowLeft className="h-4 w-4" />
@@ -308,7 +460,11 @@ export function PromptContent({ prompt }: PromptContentProps) {
         <div className="flex flex-wrap gap-4 text-sm text-muted-foreground">
           <span className="flex items-center gap-1">
             <User className="h-4 w-4" />
-            {prompt.author}
+            {authorUsername ? (
+              <Link className="hover:underline" href={localizeHref(locale, "/user/" + authorUsername)}>
+                {prompt.author}
+              </Link>
+            ) : prompt.author}
           </span>
           <span className="flex items-center gap-1">
             <Hash className="h-4 w-4" />
@@ -338,7 +494,7 @@ export function PromptContent({ prompt }: PromptContentProps) {
           </CardHeader>
           <CardContent className="space-y-4">
             {promptVariables.map((variable) => (
-              <div key={variable.name}>
+              <div key={`${prompt.id}:${variable.name}`}>
                 <Label htmlFor={variable.name}>
                   {variable.label}
                   {variable.required && (
@@ -350,25 +506,50 @@ export function PromptContent({ prompt }: PromptContentProps) {
                     {variable.description}
                   </p>
                 )}
-                {variable.type === "multiline" ? (
+                {variable.type === "file" ? (
+                  <PromptTextInput
+                    id={variable.name}
+                    label={variable.label}
+                    value={Object.hasOwn(variableValues, variable.name) ? variableValues[variable.name] : variable.default ?? ""}
+                    onChange={(value) => updateVariable(variable.name, value)}
+                    onReadStateChange={handleFileReadState}
+                    placeholder="Paste file contents or load a text file..."
+                    rows={4}
+                    className="font-mono"
+                  />
+                ) : variable.type === "multiline" ? (
                   <Textarea
                     id={variable.name}
-                    value={variableValues[variable.name] ?? ""}
+                    value={Object.hasOwn(variableValues, variable.name) ? variableValues[variable.name] : variable.default ?? ""}
                     onChange={(e) =>
                       updateVariable(variable.name, e.target.value)
                     }
-                    placeholder={getVariablePlaceholder(variable.name, variable.type)}
+                    placeholder={variable.default ?? getVariablePlaceholder(variable.name, variable.type)}
                     rows={3}
                   />
+                ) : variable.type === "select" && variable.options?.length ? (
+                  <Select
+                    value={Object.hasOwn(variableValues, variable.name) ? variableValues[variable.name] : variable.default ?? ""}
+                    onValueChange={(value) => updateVariable(variable.name, value)}
+                  >
+                    <SelectTrigger id={variable.name}>
+                      <SelectValue placeholder="Select an option" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {variable.options.map((option) => (
+                        <SelectItem key={option} value={option}>{option}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 ) : (
                   <Input
                     id={variable.name}
                     type="text"
-                    value={variableValues[variable.name] ?? ""}
+                    value={Object.hasOwn(variableValues, variable.name) ? variableValues[variable.name] : variable.default ?? ""}
                     onChange={(e) =>
                       updateVariable(variable.name, e.target.value)
                     }
-                    placeholder={getVariablePlaceholder(variable.name, variable.type)}
+                    placeholder={variable.default ?? getVariablePlaceholder(variable.name, variable.type)}
                   />
                 )}
               </div>
@@ -383,9 +564,13 @@ export function PromptContent({ prompt }: PromptContentProps) {
           <CardTitle className="text-lg">Additional Context</CardTitle>
         </CardHeader>
         <CardContent>
-          <Textarea
+          <PromptTextInput
+            key={prompt.id}
+            id="context"
+            label="Additional Context"
             value={context}
-            onChange={(e) => setContext(e.target.value)}
+            onChange={setContext}
+            onReadStateChange={handleFileReadState}
             placeholder="Paste code, documentation, or other context here..."
             rows={4}
           />
@@ -401,6 +586,7 @@ export function PromptContent({ prompt }: PromptContentProps) {
               variant="outline"
               size="sm"
               onClick={handleCopy}
+              disabled={readingFiles}
               className="gap-2"
             >
               {copied ? (
@@ -414,6 +600,7 @@ export function PromptContent({ prompt }: PromptContentProps) {
               variant="outline"
               size="sm"
               onClick={handleInstall}
+              disabled={exporting || readingFiles}
               className="gap-2"
             >
               <Terminal className="h-4 w-4" />
@@ -423,6 +610,7 @@ export function PromptContent({ prompt }: PromptContentProps) {
               variant="outline"
               size="sm"
               onClick={handleDownload}
+              disabled={exporting || readingFiles}
               className="gap-2"
             >
               <Download className="h-4 w-4" />

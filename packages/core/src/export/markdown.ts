@@ -1,9 +1,11 @@
 // packages/core/src/export/markdown.ts
 // Generate standalone markdown files from prompts
 
+import type { Bundle } from "../prompts/bundles";
 import type { Prompt } from "../prompts/types";
-import type { Workflow } from "../prompts/workflows";
+import { getWorkflowSourceUrl, type Workflow, type WorkflowStep } from "../prompts/workflows";
 import { getPrompt } from "../prompts/registry";
+import { generateWorkflowStepReference } from "./workflow-reference";
 
 /**
  * Get a code fence that doesn't conflict with content.
@@ -73,15 +75,22 @@ export function generatePromptMarkdown(prompt: Prompt): string {
 /**
  * Generate markdown bundle for multiple prompts
  */
-export function generateBundleMarkdown(prompts: Prompt[], title: string): string {
+export function generateBundleMarkdown(prompts: Prompt[], title: string | Bundle): string {
   const sections: string[] = [
-    `# ${title}`,
+    `# ${typeof title === "string" ? title : title.title}`,
     "",
     `A collection of ${prompts.length} prompts from JeffreysPrompts.com`,
     "",
-    "## Table of Contents",
-    "",
   ];
+
+  if (typeof title !== "string") {
+    sections.push(title.description, "", `**Author:** ${title.author}`, `**Version:** ${title.version}`, "");
+    if (title.workflow) sections.push("## Workflow", "", title.workflow, "");
+    if (title.whenToUse?.length) {
+      sections.push("## When to Use", "", ...title.whenToUse.map((use) => `- ${use}`), "");
+    }
+  }
+  sections.push("## Table of Contents", "");
 
   for (const prompt of prompts) {
     sections.push(`- [${prompt.title}](#${prompt.id})`);
@@ -105,7 +114,11 @@ export function generateBundleMarkdown(prompts: Prompt[], title: string): string
 /**
  * Generate markdown for a workflow (ordered prompt chain)
  */
-export function generateWorkflowMarkdown(workflow: Workflow): string {
+export function generateWorkflowMarkdown(
+  workflow: Workflow,
+  resolvePrompt: (id: string, step: WorkflowStep, index: number) => Prompt | undefined = getPrompt
+): string {
+  const sourceUrl = getWorkflowSourceUrl(workflow);
   const sections: string[] = [
     `# ${workflow.title}`,
     "",
@@ -122,12 +135,11 @@ export function generateWorkflowMarkdown(workflow: Workflow): string {
   sections.push("", "## Steps", "");
 
   workflow.steps.forEach((step, index) => {
-    const prompt = getPrompt(step.promptId);
+    const prompt = resolvePrompt(step.promptId, step, index);
     const stepTitle = prompt?.title ?? step.promptId;
 
     sections.push(`### Step ${index + 1}: ${stepTitle}`, "");
-    sections.push(`**Prompt ID:** \`${step.promptId}\``);
-    sections.push(`**Handoff note:** ${step.note}`);
+    sections.push(...generateWorkflowStepReference(step, prompt));
 
     if (!prompt) {
       sections.push("", "_Prompt not found in registry._", "");
@@ -145,7 +157,7 @@ export function generateWorkflowMarkdown(workflow: Workflow): string {
   sections.push(
     "---",
     "",
-    `*From [JeffreysPrompts.com](https://jeffreysprompts.com/workflows/${workflow.id})*`
+    `*From [JeffreysPrompts.com](${sourceUrl})*`
   );
 
   return sections.join("\n") + "\n";

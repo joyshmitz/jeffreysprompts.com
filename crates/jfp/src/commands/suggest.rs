@@ -1,20 +1,18 @@
-//! Suggest command implementation
-//!
-//! From EXISTING_JFP_STRUCTURE.md section 12 (suggest):
-//! - Suggests prompts for a task description
-//! - Uses FTS5 search as a simple relevance mechanism
-//! - Semantic search option (not yet implemented)
+//! Task suggestions using SQLite BM25 and an optional offline hash reranker.
+
+mod semantic;
 
 use std::process::ExitCode;
 
 use serde::Serialize;
+use serde_json::json;
 
-use crate::registry::bundled_prompts;
 use crate::storage::Database;
 
 #[derive(Serialize)]
 struct SuggestOutput {
     task: String,
+    total: usize,
     suggestions: Vec<Suggestion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     semantic: Option<bool>,
@@ -31,50 +29,48 @@ struct Suggestion {
     reason: Option<String>,
 }
 
-pub fn run(task: &str, limit: usize, semantic: bool, use_json: bool) -> ExitCode {
-    if semantic {
-        if use_json {
-            println!(r#"{{"error": "semantic_not_implemented", "message": "Semantic search not yet available"}}"#);
-        } else {
-            eprintln!("Semantic search not yet implemented. Using keyword search.");
-        }
-        // Continue with keyword search
+fn fail(code: &str, message: impl std::fmt::Display, use_json: bool) -> ExitCode {
+    if use_json {
+        println!("{}", json!({ "error": code, "message": message.to_string() }));
+    } else {
+        eprintln!("{message}");
     }
+    ExitCode::FAILURE
+}
 
-    // Open database
-    let db = match Database::open() {
+pub fn run(task: &str, limit: usize, semantic: bool, category: Option<&str>, tags: &[String], use_json: bool) -> ExitCode {
+    if task.trim().is_empty() {
+        return fail("empty_task", "Please provide a task description", use_json);
+    }
+    if limit == 0 {
+        return fail("invalid_limit", "Provide a positive number for --limit", use_json);
+    }
+    // Match the TypeScript CLI's bounded candidate pool. Retrieve beyond the
+    // display limit so the reranker can promote a lower-ranked keyword hit.
+    let limit = limit.min(100);
+    let candidate_limit = if semantic { (limit * 3).max(10) } else { limit };
+    let db = match Database::open_catalog() {
         Ok(db) => db,
-        Err(e) => {
-            if use_json {
-                eprintln!(r#"{{"error": "database_error", "message": "{}"}}"#, e);
-            } else {
-                eprintln!("Error opening database: {}", e);
-            }
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return fail("database_error", error, use_json),
     };
-
-    // Seed if empty
-    let count = db.prompt_count().unwrap_or(0);
-    if count == 0 {
-        let prompts = bundled_prompts();
-        for prompt in &prompts {
-            let _ = db.upsert_prompt(prompt);
+    let mut results = match db.search_text_filtered(task, candidate_limit, category, tags) {
+        Ok(results) => results,
+        Err(error) => return fail("search_error", error, use_json),
+    };
+    if semantic && !results.is_empty() {
+        let query = semantic::embedding(task);
+        let max_score = results.iter().map(|(_, score)| *score).fold(0.0_f64, f64::max);
+        for (prompt, score) in &mut results {
+            let description = prompt.description.as_deref().unwrap_or_default();
+            let text = format!("{} {description} {}", prompt.title, prompt.tags.join(" "));
+            // SQLite BM25 values can be much smaller than one. Scale to the
+            // best candidate so lexical relevance still receives its 40% weight.
+            let lexical = if max_score > 0.0 { *score / max_score } else { 0.0 };
+            *score = 0.4 * lexical + 0.6 * semantic::similarity(&query, &semantic::embedding(&text));
         }
+        results.sort_by(|(left, a), (right, b)| b.total_cmp(a).then_with(|| left.id.cmp(&right.id)));
+        results.truncate(limit);
     }
-
-    // Search for relevant prompts using FTS5
-    let results = match db.search(task, limit) {
-        Ok(r) => r,
-        Err(e) => {
-            if use_json {
-                eprintln!(r#"{{"error": "search_error", "message": "{}"}}"#, e);
-            } else {
-                eprintln!("Error searching: {}", e);
-            }
-            return ExitCode::FAILURE;
-        }
-    };
 
     let suggestions: Vec<Suggestion> = results
         .into_iter()
@@ -86,7 +82,7 @@ pub fn run(task: &str, limit: usize, semantic: bool, use_json: bool) -> ExitCode
                 id: prompt.id,
                 title: prompt.title,
                 description: prompt.description,
-                relevance: score,
+                relevance: if semantic { score.clamp(0.0, 1.0) } else { score },
                 reason: Some(reason),
             }
         })
@@ -95,15 +91,13 @@ pub fn run(task: &str, limit: usize, semantic: bool, use_json: bool) -> ExitCode
     if use_json {
         let output = SuggestOutput {
             task: task.to_string(),
+            total: suggestions.len(),
             suggestions,
-            semantic: if semantic { Some(false) } else { None },
+            semantic: semantic.then_some(true),
         };
         match serde_json::to_string_pretty(&output) {
             Ok(json) => println!("{}", json),
-            Err(e) => {
-                eprintln!(r#"{{"error": "serialization_error", "message": "{}"}}"#, e);
-                return ExitCode::FAILURE;
-            }
+            Err(error) => return fail("serialization_error", error, use_json),
         }
     } else {
         if suggestions.is_empty() {

@@ -7,8 +7,8 @@
 use std::process::ExitCode;
 
 use serde::Serialize;
+use serde_json::json;
 
-use crate::registry::bundled_prompts;
 use crate::storage::Database;
 use crate::types::PromptSummary;
 
@@ -31,67 +31,37 @@ struct SearchOutput {
     offline: Option<bool>,
 }
 
-pub fn run(query: &str, limit: usize, use_json: bool) -> ExitCode {
+fn fail(code: &str, message: impl std::fmt::Display, use_json: bool) -> ExitCode {
+    if use_json {
+        println!("{}", json!({ "error": code, "message": message.to_string() }));
+    } else {
+        eprintln!("Error: {message}");
+    }
+    ExitCode::FAILURE
+}
+
+pub fn run(query: &str, limit: usize, category: Option<&str>, tags: &[String], use_json: bool) -> ExitCode {
     // Validate limit
     if limit == 0 || limit > 100 {
-        if use_json {
-            eprintln!(r#"{{"error": "invalid_limit", "message": "Limit must be between 1 and 100"}}"#);
-        } else {
-            eprintln!("Error: Limit must be between 1 and 100");
-        }
-        return ExitCode::FAILURE;
+        return fail("invalid_limit", "Limit must be between 1 and 100", use_json);
     }
 
     // Validate query
     if query.trim().is_empty() {
-        if use_json {
-            eprintln!(r#"{{"error": "empty_query", "message": "Search query cannot be empty"}}"#);
-        } else {
-            eprintln!("Error: Search query cannot be empty");
-        }
-        return ExitCode::FAILURE;
+        return fail("empty_query", "Search query cannot be empty", use_json);
     }
 
     // Open database
-    let db = match Database::open() {
+    let db = match Database::open_catalog() {
         Ok(db) => db,
-        Err(e) => {
-            if use_json {
-                eprintln!(r#"{{"error": "database_error", "message": "{}"}}"#, e);
-            } else {
-                eprintln!("Error opening database: {}", e);
-            }
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return fail("database_error", format!("{error:#}"), use_json),
     };
 
-    // Seed if empty
-    let count = db.prompt_count().unwrap_or(0);
-    if count == 0 {
-        let prompts = bundled_prompts();
-        for prompt in &prompts {
-            let _ = db.upsert_prompt(prompt);
-        }
-    }
-
-    // Search using FTS5
-    let results = match db.search(query, limit) {
-        Ok(r) => r,
-        Err(e) => {
-            // FTS5 query syntax error - try escaping special chars
-            let escaped_query = escape_fts_query(query);
-            match db.search(&escaped_query, limit) {
-                Ok(r) => r,
-                Err(_) => {
-                    if use_json {
-                        eprintln!(r#"{{"error": "search_error", "message": "{}"}}"#, e);
-                    } else {
-                        eprintln!("Search error: {}", e);
-                    }
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
+    // Use the same literal, any-term search as suggestions and MCP. User text
+    // must not accidentally become an FTS operator or a required whole phrase.
+    let results = match db.search_text_filtered(query, limit, category, tags) {
+        Ok(results) => results,
+        Err(error) => return fail("search_error", format!("{error:#}"), use_json),
     };
 
     let result_count = results.len();
@@ -112,10 +82,7 @@ pub fn run(query: &str, limit: usize, use_json: bool) -> ExitCode {
         };
         match serde_json::to_string_pretty(&output) {
             Ok(json) => println!("{}", json),
-            Err(e) => {
-                eprintln!(r#"{{"error": "serialization_error", "message": "{}"}}"#, e);
-                return ExitCode::FAILURE;
-            }
+            Err(error) => return fail("serialization_error", error, use_json),
         }
     } else {
         if results.is_empty() {
@@ -125,8 +92,8 @@ pub fn run(query: &str, limit: usize, use_json: bool) -> ExitCode {
             for (prompt, score) in &results {
                 println!("  {} - {} (score: {:.2})", prompt.id, prompt.title, score);
                 if let Some(desc) = &prompt.description {
-                    let truncated = if desc.len() > 60 {
-                        format!("{}...", &desc[..57])
+                    let truncated = if desc.chars().nth(60).is_some() {
+                        format!("{}...", desc.chars().take(57).collect::<String>())
                     } else {
                         desc.clone()
                     };
@@ -138,11 +105,4 @@ pub fn run(query: &str, limit: usize, use_json: bool) -> ExitCode {
     }
 
     ExitCode::SUCCESS
-}
-
-/// Escape special FTS5 characters in query
-fn escape_fts_query(query: &str) -> String {
-    // FTS5 special characters: * - + " ( ) { } [ ] ^ ~ : \
-    // For simple queries, we can just wrap in quotes
-    format!("\"{}\"", query.replace('"', "\"\""))
 }

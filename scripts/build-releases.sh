@@ -5,12 +5,13 @@
 #
 # Platforms:
 #   - linux-x64
+#   - linux-x64-baseline (explicit older-CPU asset for the cloud mirror)
 #   - linux-arm64
 #   - darwin-x64
 #   - darwin-arm64
 #   - windows-x64
 
-set -e
+set -euo pipefail
 
 # Colors
 GREEN='\033[0;32m'
@@ -43,7 +44,8 @@ echo -e "${BLUE}Building jfp CLI for all platforms...${NC}\n"
 # Platform configurations
 # Format: target:output_name
 PLATFORMS=(
-  "bun-linux-x64:jfp-linux-x64"
+  "bun-linux-x64-baseline:jfp-linux-x64"
+  "bun-linux-x64-baseline:jfp-linux-x64-baseline"
   "bun-linux-arm64:jfp-linux-arm64"
   "bun-darwin-x64:jfp-darwin-x64"
   "bun-darwin-arm64:jfp-darwin-arm64"
@@ -58,11 +60,15 @@ for platform_config in "${PLATFORMS[@]}"; do
 
   echo -e "${YELLOW}Building for $TARGET...${NC}"
 
-  if bun build --compile --target="$TARGET" ./jfp.ts --outfile "$OUTPUT_PATH" 2>/dev/null; then
+  if bun build --compile --target="$TARGET" ./jfp.ts --outfile "$OUTPUT_PATH"; then
+    if [[ "$(uname -s)" == "Darwin" && "$TARGET" == bun-darwin-* ]] && command -v codesign >/dev/null 2>&1; then
+      codesign --force --sign - "$OUTPUT_PATH"
+    fi
     SIZE=$(du -h "$OUTPUT_PATH" | cut -f1)
     echo -e "${GREEN}  ✓ $OUTPUT_NAME ($SIZE)${NC}"
   else
-    echo -e "${YELLOW}  ⚠ Failed to build for $TARGET (may not be supported on this system)${NC}"
+    echo "Failed to build for $TARGET; refusing incomplete release checksums." >&2
+    exit 1
   fi
 done
 
@@ -86,7 +92,7 @@ hash_file() {
   return 1
 }
 
-> "$CHECKSUM_FILE"
+: > "$CHECKSUM_FILE"
 
 for file in "$OUTPUT_DIR"/jfp-*; do
   if [[ ! -f "$file" ]]; then
@@ -108,7 +114,7 @@ echo ""
 echo -e "${GREEN}Build complete!${NC}"
 echo ""
 echo "Files:"
-ls -lh "$OUTPUT_DIR"/ | tail -n +2
+ls -lh "$OUTPUT_DIR"/
 
 echo ""
 echo "Checksums:"

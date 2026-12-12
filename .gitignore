@@ -116,8 +116,11 @@ apps/web/public/registry.manifest.json
 # Beads (tracked separately by bd)
 # ------------------------------------------------------------------------------
 # Note: .beads/ is managed by beads and should be committed
-# The daemon socket is excluded
+# The daemon socket and per-process writer locks are excluded
 .beads/*.sock
+.beads/.write.lock
+.beads/.sync.lock
+.beads/.br-*-write-*.lock
 
 # bv (beads viewer) local config and caches
 .bv/
@@ -138,3 +141,17 @@ ignore
 mcp_agent_mail
 .mcp_agent_mail_stub
 target/
+
+# Runtime SQLite databases
+storage.sqlite3
+storage.sqlite3-*
+*.sqlite3.bak
+
+# UBS scan output files
+.ubs-*.json
+.ubs-*.txt
+ubs-report.*
+
+# Temporary fix scripts (agent-generated one-off patches)
+fix-*.js
+fix-*.mjs

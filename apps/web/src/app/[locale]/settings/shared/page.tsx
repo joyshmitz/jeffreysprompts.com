@@ -13,16 +13,21 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { useLocale } from "next-intl";
 import { ArrowLeft, Link2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useToast } from "@/components/ui/toast";
 import ShareManagement, { type ManagedShareLink } from "@/components/sharing/ShareManagement";
+import { localizeHref } from "@/i18n/config";
 import { getPrompt } from "@jeffreysprompts/core/prompts/registry";
 import { getBundle } from "@jeffreysprompts/core/prompts/bundles";
 import { getWorkflow } from "@jeffreysprompts/core/prompts/workflows";
 
-function resolveContentTitle(contentType: string, contentId: string): string {
+function resolveContentTitle(contentType: string, contentId: string, serverTitle?: string | null): string {
+  // Collections have no global catalog entry. The owner-only API also knows
+  // newer titles than the catalog bundled with this client.
+  if (typeof serverTitle === "string" && serverTitle.trim()) return serverTitle;
   switch (contentType) {
     case "prompt": {
       const prompt = getPrompt(contentId);
@@ -45,7 +50,9 @@ interface ApiShareLink {
   code: string;
   contentType: "prompt" | "bundle" | "workflow" | "collection";
   contentId: string;
+  contentTitle?: string | null;
   viewCount: number;
+  isPasswordProtected: boolean;
   expiresAt: string | null;
   isExpired: boolean;
   isActive: boolean;
@@ -54,53 +61,49 @@ interface ApiShareLink {
 }
 
 export default function SharedLinksPage() {
+  const locale = useLocale();
   const { success, error } = useToast();
   const [shareLinks, setShareLinks] = useState<ManagedShareLink[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  const fetchShareLinks = useCallback(async () => {
+  const fetchShareLinks = useCallback(async (): Promise<boolean> => {
     try {
       const response = await fetch(
-        "/api/share/mine?includeInactive=true"
+        "/api/share/mine"
       );
 
       if (!response.ok) {
         if (response.status === 400) {
           setShareLinks([]);
-          return;
+          return true;
         }
         throw new Error("Failed to fetch share links");
       }
 
       const data = await response.json();
-      // Map API content types to shareable content types
-      const mapContentType = (apiType: string): ManagedShareLink["contentType"] => {
-        if (apiType === "bundle") return "pack";
-        if (apiType === "workflow") return "collection"; // workflows mapped to collection for UI purposes
-        if (apiType === "prompt" || apiType === "pack" || apiType === "skill" || apiType === "collection") {
-          return apiType;
-        }
-        return "prompt"; // fallback
-      };
 
-      const links: ManagedShareLink[] = (data.links as ApiShareLink[]).map(
-        (link) => ({
+      const links: ManagedShareLink[] = (data.links as ApiShareLink[])
+        .filter((link) => link.isActive)
+        .map((link) => ({
           linkCode: link.code,
           url: link.url,
           password: null,
+          isPasswordProtected: link.isPasswordProtected,
+          isActive: link.isActive,
           expiresAt: link.expiresAt,
           viewCount: link.viewCount,
           createdAt: link.createdAt,
-          contentType: mapContentType(link.contentType),
-          contentTitle: resolveContentTitle(link.contentType, link.contentId),
+          contentType: link.contentType,
+          contentTitle: resolveContentTitle(link.contentType, link.contentId, link.contentTitle),
           contentId: link.contentId,
-        })
-      );
+        }));
 
       setShareLinks(links);
+      return true;
     } catch {
       error("Failed to load share links", "Please try again later");
+      return false;
     }
   }, [error]);
 
@@ -115,9 +118,11 @@ export default function SharedLinksPage() {
 
   const handleRefresh = useCallback(async () => {
     setIsRefreshing(true);
-    await fetchShareLinks();
+    const refreshed = await fetchShareLinks();
     setIsRefreshing(false);
-    success("Share links refreshed");
+    if (refreshed) {
+      success("Share links refreshed");
+    }
   }, [fetchShareLinks, success]);
 
   const handleRevoke = useCallback(async (linkCode: string) => {
@@ -142,7 +147,7 @@ export default function SharedLinksPage() {
         <div className="container-wide py-10">
           <div className="flex items-center gap-4 mb-4">
             <Link
-              href="/settings"
+              href={localizeHref(locale, "/settings")}
               className="text-muted-foreground hover:text-foreground transition-colors"
             >
               <ArrowLeft className="h-5 w-5" />
@@ -155,8 +160,8 @@ export default function SharedLinksPage() {
             My Shared Links
           </h1>
           <p className="mt-2 text-neutral-600 dark:text-neutral-400 max-w-2xl">
-            Manage share links you&apos;ve created for prompts, packs, and
-            skills. Revoke links anytime to stop sharing.
+            Manage share links you&apos;ve created for prompts, collections,
+            bundles, and workflows. Revoke links anytime to stop sharing.
           </p>
         </div>
       </div>
@@ -204,7 +209,7 @@ export default function SharedLinksPage() {
                 can view the content, and you can revoke access anytime.
               </p>
               <Button className="mt-6" asChild>
-                <Link href="/">Browse Prompts</Link>
+                <Link href={localizeHref(locale, "/")}>Browse Prompts</Link>
               </Button>
             </CardContent>
           </Card>
@@ -217,8 +222,8 @@ export default function SharedLinksPage() {
           </CardHeader>
           <CardContent className="text-sm text-muted-foreground space-y-3">
             <p>
-              Share links allow you to share prompts, packs, and skills with
-              others without making them public in the Swap Meet.
+              Share links allow you to share prompts, collections, bundles, and workflows
+              with others without making them public in the Swap Meet.
             </p>
             <ul className="list-disc list-inside space-y-1.5 ml-1">
               <li>

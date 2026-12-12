@@ -1,12 +1,14 @@
 
 import { describe, it, expect, beforeEach, afterEach, afterAll, beforeAll } from "bun:test";
 import { join } from "path";
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 
 // Test helpers
 let testDir: string;
 let originalJfpHome: string | undefined;
+let originalXdgConfigHome: string | undefined;
+let originalRegistryUrl: string | undefined;
 
 let output: string[] = [];
 let errors: string[] = [];
@@ -20,7 +22,11 @@ const originalExit = process.exit;
 beforeAll(() => {
   testDir = mkdtempSync(join(tmpdir(), "jfp-config-test-"));
   originalJfpHome = process.env.JFP_HOME;
+  originalXdgConfigHome = process.env.XDG_CONFIG_HOME;
+  originalRegistryUrl = process.env.JFP_REGISTRY_URL;
   process.env.JFP_HOME = testDir;
+  delete process.env.XDG_CONFIG_HOME;
+  delete process.env.JFP_REGISTRY_URL;
 });
 
 afterAll(() => {
@@ -30,6 +36,10 @@ afterAll(() => {
   } else {
     process.env.JFP_HOME = originalJfpHome;
   }
+  if (originalXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = originalXdgConfigHome;
+  if (originalRegistryUrl === undefined) delete process.env.JFP_REGISTRY_URL;
+  else process.env.JFP_REGISTRY_URL = originalRegistryUrl;
 
   // Cleanup temp directory
   try {
@@ -67,6 +77,21 @@ afterEach(() => {
 });
 
 describe("config commands", () => {
+  for (const malformed of ["{partial", '{"futureOption":true}', '{"registry":{"url":"bad"}}']) {
+    it("preserves unrecognized or malformed configuration on set: " + malformed, async () => {
+      const configDir = join(testDir, ".config", "jfp");
+      const path = join(configDir, "config.json");
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(path, malformed);
+      await expect(configSetCommand("output.json", "true", { json: true })).rejects.toThrow("process.exit(1)");
+      expect(JSON.parse(output.join("")).code).toBe("config_write_failed");
+      expect(readFileSync(path, "utf8")).toBe(malformed);
+
+      await configResetCommand({ json: true });
+      expect(JSON.parse(readFileSync(path, "utf8")).output.json).toBe(false);
+    });
+  }
+
   it("sets a boolean value", async () => {
     await configSetCommand("updates.autoCheck", "false", { json: true });
     
@@ -112,6 +137,22 @@ describe("config commands", () => {
     const result = JSON.parse(output.join(""));
     expect(result.value).toBe(1234);
   });
+
+  for (const key of ["registry.url", "registry.remote"]) {
+    it("keeps both registry endpoint names in sync when setting " + key, async () => {
+      const customUrl = "https://registry.example.com/prompts";
+      await configSetCommand(key, customUrl, { json: true });
+
+      expect(loadConfig().registry).toMatchObject({ url: customUrl, remote: customUrl });
+      const stored = JSON.parse(readFileSync(join(testDir, ".config", "jfp", "config.json"), "utf8"));
+      expect(stored.registry).toMatchObject({ url: customUrl, remote: customUrl });
+
+      // Returning to the default must not resurrect the other name's old URL.
+      const defaultUrl = "https://jeffreysprompts.com/api/prompts";
+      await configSetCommand(key, defaultUrl, { json: true });
+      expect(loadConfig().registry).toMatchObject({ url: defaultUrl, remote: defaultUrl });
+    });
+  }
 
   it("fails on unknown key", async () => {
     try {

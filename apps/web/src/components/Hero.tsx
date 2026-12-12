@@ -11,7 +11,7 @@
  * - Staggered entrance animations for visual flow
  */
 
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useCallback, useMemo, useRef, useEffect } from "react";
 import { Search, Sparkles, LayoutGrid, Zap, Star } from "lucide-react";
 import { motion } from "framer-motion";
 import { cn } from "@/lib/utils";
@@ -42,6 +42,16 @@ export function Hero({
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const searchDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasMounted = useRef(false);
+
+  // Stable callbacks for category pills - avoids new function per pill per render
+  const categoryClickHandlers = useMemo(() => {
+    const handlers = new Map<PromptCategory | null, () => void>();
+    handlers.set(null, () => onCategorySelect?.(null));
+    for (const cat of categories) {
+      handlers.set(cat, () => onCategorySelect?.(cat));
+    }
+    return handlers;
+  }, [categories, onCategorySelect]);
 
   const modifierKey =
     typeof navigator === "undefined"
@@ -231,7 +241,7 @@ export function Hero({
             <div
               role="group"
               aria-label="Filter by category"
-              className="flex items-center justify-center gap-3 flex-nowrap"
+              className="flex items-center gap-3 w-max mx-auto"
             >
               <MagneticButton
                 type="button"
@@ -239,12 +249,12 @@ export function Hero({
                 strength={0.2}
                 glowColor="rgba(99, 102, 241, 0.4)"
                 className={cn(
-                  "min-h-0 py-2 px-6 rounded-full text-sm",
+                  "min-h-0 py-2 px-6 rounded-full text-sm whitespace-nowrap shrink-0",
                   selectedCategory === null
                     ? ""
                     : "bg-neutral-100/50 dark:bg-neutral-800/50 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
                 )}
-                onClick={() => onCategorySelect?.(null)}
+                onClick={categoryClickHandlers.get(null)}
               >
                 All
               </MagneticButton>
@@ -257,12 +267,12 @@ export function Hero({
                   strength={0.15}
                   glowColor="rgba(99, 102, 241, 0.4)"
                   className={cn(
-                    "min-h-0 py-2 px-6 rounded-full text-sm capitalize",
+                    "min-h-0 py-2 px-6 rounded-full text-sm capitalize whitespace-nowrap shrink-0",
                     selectedCategory === category
                       ? ""
                       : "bg-neutral-100/50 dark:bg-neutral-800/50 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
                   )}
-                  onClick={() => onCategorySelect?.(category)}
+                  onClick={categoryClickHandlers.get(category)}
                 >
                   {category}
                 </MagneticButton>

@@ -13,6 +13,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test"
 import { join } from "path";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
+import { createHash } from "node:crypto";
 import { prompts } from "@jeffreysprompts/core/prompts";
 import type { Server } from "bun";
 
@@ -26,6 +27,7 @@ let lastRequestETag: string | null = null;
 
 // Test payload (subset of prompts for faster tests)
 const testPayload = {
+  schemaVersion: 1,
   prompts: prompts.slice(0, 3),
   bundles: [],
   workflows: [],
@@ -35,6 +37,8 @@ const testPayload = {
 // Current ETag for server responses
 let serverETag = "etag-v1";
 let serverPayload = testPayload;
+let manifestChecksum: string | null = null;
+let manifestRequests = 0;
 
 // Start a real HTTP test server
 function startTestServer(): Promise<number> {
@@ -42,6 +46,13 @@ function startTestServer(): Promise<number> {
     testServer = Bun.serve({
       port: 0, // Let OS assign port
       fetch(req) {
+        if (new URL(req.url).pathname === "/custom-manifest") {
+          manifestRequests++;
+          if (!manifestChecksum) return new Response(null, { status: 503 });
+          return Response.json({
+            schemaVersion: 1, version: serverPayload.version, checksums: { registry: manifestChecksum },
+          });
+        }
         requestCount++;
         const requestETag = req.headers.get("if-none-match");
         lastRequestETag = requestETag;
@@ -79,6 +90,8 @@ function stopTestServer(): void {
 
 function resetServerState(): void {
   requestCount = 0;
+  manifestRequests = 0;
+  manifestChecksum = null;
   lastRequestETag = null;
   serverETag = "etag-v1";
   serverPayload = testPayload;
@@ -156,65 +169,65 @@ beforeEach(() => {
 });
 
 describe("ETag Validation (using refreshRegistry)", () => {
-  it("sends If-None-Match header when ETag is cached", async () => {
-    // Set up cache with ETag
-    const payload = { prompts: testPayload.prompts.slice(0, 1), version: "1.0.0" };
-    const meta = {
-      version: "1.0.0",
-      etag: "etag-v1",
-      fetchedAt: new Date(Date.now() - 7200000).toISOString(), // 2 hours ago (stale)
-      promptCount: 1,
-    };
-    writeCache(payload, meta);
+  it("revalidates a fetched snapshot against its original endpoint", async () => {
+    const env = { ...process.env, JFP_REGISTRY_URL: `http://localhost:${serverPort}/api/prompts` };
+    expect((await refreshRegistry(env)).source).toBe("remote");
+    expect(lastRequestETag).toBeNull();
 
-    // Override registry URL to use test server
-    const originalUrl = process.env.JFP_REGISTRY_URL;
-    process.env.JFP_REGISTRY_URL = `http://localhost:${serverPort}/api/prompts`;
-
-    try {
-      // Use refreshRegistry which always fetches
-      await refreshRegistry();
-
-      // Verify ETag was sent
-      expect(lastRequestETag).toBe("etag-v1");
-    } finally {
-      if (originalUrl === undefined) {
-        delete process.env.JFP_REGISTRY_URL;
-      } else {
-        process.env.JFP_REGISTRY_URL = originalUrl;
-      }
-    }
+    const result = await refreshRegistry(env);
+    expect(lastRequestETag).toBe("etag-v1");
+    expect(result.notModified).toBe(true);
+    expect(result.source).toBe("cache");
+    expect(result.prompts.map((p) => p.id)).toEqual(serverPayload.prompts.map((p) => p.id));
   });
 
-  it("returns cached data on 304 Not Modified", async () => {
-    // Set up cache with matching ETag
-    const cachedPrompt = { ...testPayload.prompts[0], title: "Cached Version" };
-    const payload = { prompts: [cachedPrompt], version: "1.0.0" };
-    const meta = {
-      version: "1.0.0",
-      etag: "etag-v1", // Matches serverETag
-      fetchedAt: new Date(Date.now() - 7200000).toISOString(), // Stale
-      promptCount: 1,
-    };
-    writeCache(payload, meta);
+  it("keeps unstamped offline caches usable and upgrades them with an unconditional request", async () => {
+    const env = { ...process.env, JFP_REGISTRY_URL: `http://localhost:${serverPort}/api/prompts` };
+    writeCache({ prompts: [testPayload.prompts[0]] }, {
+      etag: serverETag, version: "legacy", fetchedAt: new Date().toISOString(), promptCount: 1,
+    });
+    expect((await loadRegistry(env, { offline: true })).prompts).toHaveLength(1);
+    expect((await refreshRegistry(env)).source).toBe("remote");
+    expect(lastRequestETag).toBeNull();
+    expect((await refreshRegistry(env)).notModified).toBe(true);
+  });
 
-    const originalUrl = process.env.JFP_REGISTRY_URL;
-    process.env.JFP_REGISTRY_URL = `http://localhost:${serverPort}/api/prompts`;
+  it("switches fresh feeds without reusing another endpoint's ETag or prompts", async () => {
+    const origin = `http://localhost:${serverPort}`;
+    const first = { ...process.env, JFP_REGISTRY_URL: origin + "/one" };
+    const second = { ...process.env, JFP_REGISTRY_URL: origin + "/two" };
+    expect((await loadRegistry(first)).source).toBe("remote");
+    expect((await loadRegistry(second, { offline: true })).source).toBe("bundled");
+    serverPayload = { ...testPayload, prompts: testPayload.prompts.slice(1), version: "other" };
+    const next = await loadRegistry(second);
+    expect(next.source).toBe("remote");
+    expect(lastRequestETag).toBeNull();
+    expect(next.prompts.map((p) => p.id)).toEqual(serverPayload.prompts.map((p) => p.id));
+    expect((await refreshRegistry(first)).source).toBe("remote");
+    expect(lastRequestETag).toBeNull();
+  });
 
-    try {
-      // Use refreshRegistry which sends ETag
-      const result = await refreshRegistry();
+  it("retains an empty published catalog offline, on 304, and after a failed refresh", async () => {
+    const env = { ...process.env, JFP_REGISTRY_URL: `http://localhost:${serverPort}/empty` };
+    serverPayload = { ...testPayload, prompts: [] };
+    expect((await loadRegistry(env)).prompts).toEqual([]);
+    expect(await loadRegistry(env, { offline: true })).toMatchObject({ source: "cache", prompts: [] });
+    expect(await refreshRegistry(env)).toMatchObject({ source: "cache", prompts: [], notModified: true });
+    serverETag = "bad";
+    serverPayload = { ...testPayload, prompts: [{ ...testPayload.prompts[0], id: "" }] };
+    expect(await refreshRegistry(env)).toMatchObject({ source: "cache", prompts: [] });
+  });
 
-      // Should return cached data (server returned 304)
-      expect(result.prompts[0].title).toBe("Cached Version");
-      expect(result.source).toBe("cache");
-    } finally {
-      if (originalUrl === undefined) {
-        delete process.env.JFP_REGISTRY_URL;
-      } else {
-        process.env.JFP_REGISTRY_URL = originalUrl;
-      }
-    }
+  it("refetches when concurrent writers leave data and metadata from different downloads", async () => {
+    const env = { ...process.env, JFP_REGISTRY_URL: `http://localhost:${serverPort}/api/prompts` };
+    await refreshRegistry(env);
+    const oldData = readFileSync(getCachePath());
+    serverETag = "etag-v2";
+    serverPayload = { ...testPayload, prompts: testPayload.prompts.slice(1) };
+    await refreshRegistry(env);
+    writeFileSync(getCachePath(), oldData);
+    expect((await loadRegistry(env)).source).toBe("remote");
+    expect(lastRequestETag).toBeNull();
   });
 
   it("updates cache when ETag changes", async () => {
@@ -449,5 +462,95 @@ describe("Request Counting (refreshRegistry)", () => {
         process.env.JFP_REGISTRY_URL = originalUrl;
       }
     }
+  });
+});
+
+describe("opt-in registry integrity", () => {
+  function configureVerification() {
+    const origin = `http://localhost:${serverPort}`;
+    writeFileSync(join(configModule.getConfigDir(), "config.json"), JSON.stringify({
+      registry: { remote: origin + "/api/prompts", manifestUrl: origin + "/custom-manifest", verifyIntegrity: true },
+    }));
+    return { ...process.env, JFP_REGISTRY_URL: origin + "/api/prompts" };
+  }
+
+  function publishManifest() {
+    manifestChecksum = "sha256:" + createHash("sha256").update(JSON.stringify(serverPayload)).digest("hex");
+  }
+
+  it("rejects a checksum-matching manifest without a release version", async () => {
+    const env = configureVerification();
+    serverPayload = { ...testPayload, version: "" };
+    publishManifest();
+    expect((await loadRegistry(env)).source).toBe("bundled");
+    expect(existsSync(getCachePath())).toBe(false);
+  });
+
+  it("preserves the last usable snapshot when an unchecked feed returns only invalid prompts", async () => {
+    const env = { ...process.env, JFP_REGISTRY_URL: `http://localhost:${serverPort}/api/prompts` };
+    expect((await refreshRegistry(env)).source).toBe("remote");
+    const previous = readFileSync(getCachePath(), "utf8");
+    const previousMeta = readFileSync(getMetaPath(), "utf8");
+    serverETag = "broken-release";
+    serverPayload = { ...testPayload, prompts: [{ ...testPayload.prompts[0], id: "" }] };
+    const result = await refreshRegistry(env);
+    expect(result.source).toBe("cache");
+    expect(readFileSync(getCachePath(), "utf8")).toBe(previous);
+    expect(readFileSync(getMetaPath(), "utf8")).toBe(previousMeta);
+  });
+
+  it("verifies the configured manifest and reuses a matching verified cache on 304", async () => {
+    const env = configureVerification();
+    // Keep the original bytes available for rechecking when validation strips
+    // a future publisher's extra prompt fields from the in-memory view.
+    serverPayload = {
+      ...testPayload,
+      prompts: testPayload.prompts.map((prompt) => ({ ...prompt, futureField: "retained on disk" })),
+    };
+    publishManifest();
+    const loaded = await loadRegistry(env);
+    expect(loaded.source).toBe("remote");
+    expect(loaded.prompts[0]).not.toHaveProperty("futureField");
+    expect(JSON.parse(readFileSync(getCachePath(), "utf8")).prompts[0].futureField).toBe("retained on disk");
+    expect((await loadRegistry(env)).source).toBe("cache");
+    expect(manifestRequests).toBe(1);
+    expect(readCacheMeta()).toMatchObject({ integrity: { checksum: manifestChecksum } });
+    expect((await refreshRegistry(env)).notModified).toBe(true);
+    expect(manifestRequests).toBe(1);
+  });
+
+  it("keeps the last good data and metadata when a new snapshot fails verification", async () => {
+    const env = configureVerification();
+    publishManifest();
+    expect((await refreshRegistry(env)).source).toBe("remote");
+    const previousData = readFileSync(getCachePath(), "utf8");
+    const previousMeta = readFileSync(getMetaPath(), "utf8");
+    serverPayload = { ...testPayload, prompts: testPayload.prompts.slice(1) };
+    serverETag = "etag-new";
+    for (const checksum of [manifestChecksum, null]) {
+      manifestChecksum = checksum;
+      const fallback = await refreshRegistry(env);
+      expect(fallback.source).toBe("cache");
+      expect(fallback.notModified).not.toBe(true);
+      expect(readFileSync(getCachePath(), "utf8")).toBe(previousData);
+      expect(readFileSync(getMetaPath(), "utf8")).toBe(previousMeta);
+    }
+  });
+
+  it("rechecks a modified cache before using its ETag and uses bundled data if verification fails", async () => {
+    const env = configureVerification();
+    publishManifest();
+    expect((await loadRegistry(env)).source).toBe("remote");
+    writeFileSync(getCachePath(), JSON.stringify({ ...testPayload, prompts: testPayload.prompts.slice(1) }));
+    manifestChecksum = null;
+    expect((await loadRegistry(env)).source).toBe("bundled");
+    expect(lastRequestETag).toBeNull();
+  });
+
+  it("fetches a custom registry without a manifest when verification is disabled", async () => {
+    const env = { ...process.env, JFP_REGISTRY_URL: `http://localhost:${serverPort}/api/prompts` };
+    expect((await loadRegistry(env)).source).toBe("remote");
+    expect(manifestRequests).toBe(0);
+    expect(readCacheMeta()).not.toHaveProperty("integrity");
   });
 });

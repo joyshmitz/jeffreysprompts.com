@@ -10,8 +10,10 @@ import {
   extractVariables,
   getMissingVariables,
   getDefaultValue,
+  validatePromptVariables,
 } from "../../src/template/render";
 import {
+  getPromptVariables,
   getDynamicDefaults,
   formatVariableName,
   getVariablePlaceholder,
@@ -112,6 +114,21 @@ describe("renderPrompt", () => {
     const prompt = makePrompt("{{X}} and {{X}} again");
     const result = renderPrompt(prompt, { X: "hello" });
     expect(result).toBe("hello and hello again");
+  });
+
+  it("never substitutes inherited object properties", () => {
+    const prompt = makePrompt("{{constructor}} {{toString}} {{__proto__}}");
+    expect(renderPrompt(prompt)).toBe(prompt.content);
+    expect(renderPrompt(prompt, JSON.parse('{"__proto__":"literal","constructor":"value"}')))
+      .toBe("value {{toString}} literal");
+  });
+
+  it("uses authored defaults when a field is left empty", () => {
+    const prompt = makePrompt("{{NAME}}", [
+      { name: "NAME", label: "Name", type: "text", default: "Default", required: true },
+    ]);
+    expect(renderPrompt(prompt, { NAME: "" })).toBe("Default");
+    expect(getMissingVariables(prompt, { NAME: "" })).toEqual([]);
   });
 });
 
@@ -214,6 +231,37 @@ describe("getMissingVariables", () => {
   it("returns empty for prompts with no variables", () => {
     const prompt = makePrompt("No variables");
     expect(getMissingVariables(prompt, {})).toEqual([]);
+  });
+
+  it("requires meaningful values and does not accept inherited properties", () => {
+    const prompt = makePrompt("{{NAME}} {{constructor}}", [
+      { name: "NAME", label: "Name", type: "text", required: true, default: "Default" },
+      { name: "constructor", label: "Constructor", type: "text", required: true },
+    ]);
+    expect(getMissingVariables(prompt, { NAME: " \n\t" })).toEqual(["NAME", "constructor"]);
+  });
+});
+
+describe("validatePromptVariables", () => {
+  const prompt = makePrompt("Deploy {{APP}} to {{ENV}}", [
+    { name: "APP", label: "Application", type: "text", required: true },
+    { name: "ENV", label: "Environment", type: "select", options: ["staging", "production"], default: "staging" },
+  ]);
+
+  it("reports missing required fields and invalid select choices together", () => {
+    const result = validatePromptVariables(prompt, { ENV: "prod" });
+    expect(result.missing).toEqual(["APP"]);
+    expect(result.invalid).toEqual([
+      { name: "ENV", message: "Environment: choose one of staging, production" },
+    ]);
+  });
+
+  it("validates defaults and explicit options using the rendered values", () => {
+    expect(validatePromptVariables(prompt, { APP: "Demo", ENV: "" }))
+      .toEqual({ missing: [], invalid: [] });
+    expect(renderPrompt(prompt, { APP: "Demo", ENV: "" })).toBe("Deploy Demo to staging");
+    expect(validatePromptVariables(prompt, { APP: "Demo", ENV: "production" }))
+      .toEqual({ missing: [], invalid: [] });
   });
 });
 
@@ -332,5 +380,50 @@ describe("getVariablePlaceholder", () => {
 
   it("returns formatted name for unknown type", () => {
     expect(getVariablePlaceholder("MY_VAR", "custom")).toBe("My Var");
+  });
+});
+
+describe("getPromptVariables", () => {
+  it("discovers undeclared Markdown inputs once in content order", () => {
+    const prompt = makePrompt("Review {{ TARGET }} with {{DETAILS}}; revisit {{TARGET}}.");
+    expect(getPromptVariables(prompt)).toEqual([
+      { name: "TARGET", label: "Target", type: "text" },
+      { name: "DETAILS", label: "Details", type: "text" },
+    ]);
+    expect(prompt.variables).toBeUndefined();
+  });
+
+  it("preserves authored types, defaults, required flags and ordering", () => {
+    const declared: PromptVariable[] = [
+      { name: "STYLE", label: "Review style", type: "select", required: true, options: ["brief", "full"], default: "brief" },
+      { name: "FILE", label: "Source file", type: "file", description: "Include the source" },
+      { name: "STYLE", label: "Duplicate", type: "text" },
+    ];
+    const prompt = makePrompt("{{TARGET}} using {{STYLE}} with {{FILE}} and {{TARGET}}", declared);
+    const original = JSON.stringify(prompt);
+    const variables = getPromptVariables(prompt);
+    expect(variables).toEqual([
+      declared[0], declared[1], { name: "TARGET", label: "Target", type: "text" },
+    ]);
+    expect(JSON.stringify(prompt)).toBe(original);
+    expect(variables).not.toBe(declared);
+  });
+
+  it("treats prototype property names as independent literal inputs", () => {
+    const prompt = makePrompt("{{constructor}} / {{toString}} / {{__proto__}} / {{constructor}}");
+    const variables = getPromptVariables(prompt);
+    expect(variables.map((variable) => variable.name)).toEqual(["constructor", "toString", "__proto__"]);
+    const values = Object.fromEntries([["constructor", "$&"], ["toString", "text"], ["__proto__", "prototype"]]);
+    expect(renderPrompt({ ...prompt, variables }, values)).toBe("$& / text / prototype / $&");
+  });
+
+  it("keeps inferred fields optional for raw rendering and preserves authored validation", () => {
+    const prompt = makePrompt("Review {{TARGET}} using {{STYLE}}", [
+      { name: "STYLE", label: "Style", type: "select", options: ["brief", "full"], default: "brief" },
+    ]);
+    const prepared = { ...prompt, variables: getPromptVariables(prompt) };
+    expect(validatePromptVariables(prepared, {})).toEqual({ missing: [], invalid: [] });
+    expect(renderPrompt(prepared)).toBe("Review {{TARGET}} using brief");
+    expect(validatePromptVariables(prepared, { STYLE: "invalid" }).invalid[0].name).toBe("STYLE");
   });
 });

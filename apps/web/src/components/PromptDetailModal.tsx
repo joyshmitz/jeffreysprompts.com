@@ -38,6 +38,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { PromptTextInput } from "@/components/PromptTextInput";
 import {
   Select,
   SelectTrigger,
@@ -51,14 +52,17 @@ import { useLocalStorage } from "@/hooks/useLocalStorage";
 import { cn } from "@/lib/utils";
 import { trackEvent } from "@/lib/analytics";
 import { trackHistoryView } from "@/lib/history/client";
-import { copyToClipboard } from "@/lib/clipboard";
+import { copyToClipboard, copyTextPromiseToClipboard } from "@/lib/clipboard";
+import { exportPrompt, type PromptExportFormat } from "@/lib/prompt-export";
+import { validatePromptDraftSize } from "@/lib/export-request";
+import { normalizePromptVariables } from "@/lib/prompt-copy";
 import {
   renderPrompt,
-  extractVariables,
-  formatVariableName,
+  getPromptVariables,
   getVariablePlaceholder,
+  validatePromptVariables,
 } from "@jeffreysprompts/core/template";
-import type { Prompt, PromptVariable } from "@jeffreysprompts/core/prompts/types";
+import type { Prompt } from "@jeffreysprompts/core/prompts/types";
 import { RatingButton, RatingDisplay } from "@/components/ratings";
 import { ReviewList } from "@/components/reviews";
 import { CostBadge } from "@/components/CostBadge";
@@ -67,6 +71,8 @@ interface PromptDetailModalProps {
   prompt: Prompt | null;
   open: boolean;
   onClose: () => void;
+  /** Original trigger when the editor was opened from a transient search dialog. */
+  returnFocusTo?: HTMLElement | null;
 }
 
 type VariableValues = Record<string, string>;
@@ -75,76 +81,90 @@ export function PromptDetailModal({
   prompt,
   open,
   onClose,
+  returnFocusTo,
 }: PromptDetailModalProps) {
   const isMobile = useIsMobile();
   const { success, error } = useToast();
   const [copied, setCopied] = useState(false);
-  const [context, setContext] = useState("");
+  const [installing, setInstalling] = useState(false);
+  const [contextDraft, setContextDraft] = useState<{ promptId: string; value: string } | null>(null);
+  const context = contextDraft?.promptId === prompt?.id ? contextDraft?.value ?? "" : "";
+  const setContext = useCallback((value: string) => {
+    setContextDraft({ promptId: prompt?.id ?? "", value });
+  }, [prompt?.id]);
+  const [readingFields, setReadingFields] = useState<ReadonlySet<string>>(() => new Set());
+  const handleFileReadState = useCallback((field: string, reading: boolean) => {
+    setReadingFields((current) => {
+      if (current.has(field) === reading) return current;
+      const next = new Set(current);
+      if (reading) next.add(field);
+      else next.delete(field);
+      return next;
+    });
+  }, []);
+  const readingFiles = readingFields.size > 0;
   const copiedResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prefersReducedMotion = useReducedMotion();
   const handleClose = useCallback(() => {
     setCopied(false);
     setContext("");
     onClose();
-  }, [onClose]);
+    if (isMobile && returnFocusTo?.isConnected) returnFocusTo.focus();
+  }, [onClose, setContext, isMobile, returnFocusTo]);
 
   // Store variable values per prompt ID in localStorage
   const storageKey = prompt ? `jfp-vars-${prompt.id}` : "";
-  const [variableValues, setVariableValues] = useLocalStorage<VariableValues>(
+  const [storedVariableValues, setVariableValues] = useLocalStorage<VariableValues>(
     storageKey,
     {}
   );
+  const variableValues = useMemo(
+    () => prompt ? normalizePromptVariables(prompt, storedVariableValues) : {},
+    [prompt, storedVariableValues]
+  );
 
-  // Extract variables from content and merge with defined variables
-  const promptVariables = useMemo(() => {
-    if (!prompt) return [];
-
-    // Get variables defined in the prompt
-    const defined = prompt.variables ?? [];
-
-    // Extract any additional variables from content that aren't defined
-    const extractedNames = extractVariables(prompt.content);
-    const definedNames = new Set(defined.map((v) => v.name));
-
-    // Create entries for undefined variables found in content
-    const undefinedVars: PromptVariable[] = extractedNames
-      .filter((name) => !definedNames.has(name))
-      .map((name) => ({
-        name,
-        label: formatVariableName(name),
-        type: "text" as const,
-      }));
-
-    return [...defined, ...undefinedVars];
-  }, [prompt]);
+  const promptVariables = useMemo(() => prompt ? getPromptVariables(prompt) : [], [prompt]);
 
   // Render prompt with current variable values and context
   const renderedContent = useMemo(() => {
     if (!prompt) return "";
     
-    // Inject placeholders for dynamic variables that are usually provided by the environment
-    const dynamicDefaults = {
-      CWD: "(your-current-directory)",
-      PROJECT_NAME: "(your-project-name)",
-      GIT_BRANCH: "(your-git-branch)",
-    };
-
-    let content = renderPrompt(prompt, { ...dynamicDefaults, ...variableValues });
+    let content = renderPrompt(prompt, variableValues);
     if (context.trim()) {
       content += `\n\n---\n\n**Context:**\n${context}`;
     }
     return content;
   }, [prompt, variableValues, context]);
 
+  const validateDraft = useCallback((format: PromptExportFormat = "md") => {
+    if (!prompt || readingFiles) return false;
+    try {
+      validatePromptDraftSize(prompt.id, variableValues, context, format);
+    } catch (cause) {
+      error("Prompt is too large", cause instanceof Error ? cause.message : "Shorten the prompt inputs.");
+      return false;
+    }
+    const { missing, invalid } = validatePromptVariables(prompt, variableValues);
+    if (!missing.length && !invalid.length) return true;
+    const labels = missing.map((name) =>
+      prompt.variables?.find((variable) => variable.name === name)?.label ?? name
+    );
+    error("Complete the prompt", [
+      labels.length ? `Required: ${labels.join(", ")}.` : "",
+      ...invalid.map((issue) => issue.message),
+    ].filter(Boolean).join(" "));
+    return false;
+  }, [prompt, variableValues, context, readingFiles, error]);
+
   // Update a single variable value
   const updateVariable = useCallback(
     (name: string, value: string) => {
       setVariableValues((prev) => ({
-        ...prev,
+        ...(prompt ? normalizePromptVariables(prompt, prev) : {}),
         [name]: value,
       }));
     },
-    [setVariableValues]
+    [prompt, setVariableValues]
   );
 
   useEffect(() => {
@@ -154,6 +174,7 @@ export function PromptDetailModal({
 
   // Copy to clipboard
   const handleCopy = useCallback(async () => {
+    if (!validateDraft()) return;
     const result = await copyToClipboard(renderedContent);
 
     if (result.success) {
@@ -179,19 +200,16 @@ export function PromptDetailModal({
     } else {
       error("Failed to copy", "Please try again");
     }
-  }, [renderedContent, prompt, success, error]);
+  }, [renderedContent, prompt, success, error, validateDraft]);
 
   // Generate install command and copy
   const handleInstall = useCallback(async () => {
-    if (!prompt) return;
+    if (!prompt || installing || !validateDraft("install")) return;
+    setInstalling(true);
     try {
-      const baseUrl = typeof window !== "undefined"
-        ? window.location.origin
-        : "https://jeffreysprompts.com";
-      const params = new URLSearchParams({ ids: prompt.id });
-      const url = `${baseUrl}/install.sh?${params.toString()}`;
-      const command = `curl -fsSL "${url}" | bash`;
-      const result = await copyToClipboard(command);
+      const result = await copyTextPromiseToClipboard(
+        exportPrompt(prompt, "install", variableValues, context)
+      );
 
       if (result.success) {
         success("Install command copied", `Paste in terminal to install "${prompt.title}"`);
@@ -199,14 +217,16 @@ export function PromptDetailModal({
       } else {
         error("Failed to copy", "Please try again");
       }
-    } catch {
-      error("Failed to copy", "Please try again");
+    } catch (cause) {
+      error("Install export failed", cause instanceof Error ? cause.message : "Please try again");
+    } finally {
+      setInstalling(false);
     }
-  }, [prompt, success, error]);
+  }, [prompt, variableValues, context, installing, validateDraft, success, error]);
 
   // Download as markdown
   const handleDownload = useCallback(() => {
-    if (!prompt) return;
+    if (!prompt || !validateDraft()) return;
 
     const blob = new Blob([renderedContent], { type: "text/markdown" });
     const url = URL.createObjectURL(blob);
@@ -221,11 +241,12 @@ export function PromptDetailModal({
       if (a.parentNode) {
         a.parentNode.removeChild(a);
       }
-      URL.revokeObjectURL(url);
+      // Delay revoking URL to ensure browser has started download
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
     success("Downloaded", `${prompt.id}.md`);
     trackEvent("export", { id: prompt.id, format: "md", source: "modal" });
-  }, [prompt, renderedContent, success]);
+  }, [prompt, renderedContent, success, validateDraft]);
 
   useEffect(() => {
     if (open && prompt) {
@@ -314,24 +335,35 @@ export function PromptDetailModal({
           </h4>
           <div className="grid gap-6 sm:grid-cols-2">
             {promptVariables.map((variable) => (
-              <div key={variable.name} className="space-y-2">
+              <div key={`${prompt.id}:${variable.name}`} className="space-y-2">
                 <Label htmlFor={`var-${variable.name}`} className="text-xs font-bold uppercase tracking-wider text-neutral-500">
                   {variable.label}
                   {variable.required && (
                     <span className="text-rose-500 ml-1">*</span>
                   )}
                 </Label>
-                {variable.type === "multiline" ? (
+                {variable.type === "file" ? (
+                  <PromptTextInput
+                    id={`var-${variable.name}`}
+                    label={variable.label}
+                    value={Object.hasOwn(variableValues, variable.name) ? variableValues[variable.name] : variable.default ?? ""}
+                    onChange={(value) => updateVariable(variable.name, value)}
+                    onReadStateChange={handleFileReadState}
+                    placeholder="Paste file contents or load a text file..."
+                    rows={4}
+                    className="font-mono bg-white dark:bg-neutral-950/50 border-neutral-200 dark:border-neutral-800"
+                  />
+                ) : variable.type === "multiline" ? (
                   <Textarea
                     id={`var-${variable.name}`}
-                    value={variableValues[variable.name] ?? variable.default ?? ""}
+                    value={Object.hasOwn(variableValues, variable.name) ? variableValues[variable.name] : variable.default ?? ""}
                     onChange={(e) => updateVariable(variable.name, e.target.value)}
-                    placeholder={getVariablePlaceholder(variable.name, variable.type)}
+                    placeholder={variable.default ?? getVariablePlaceholder(variable.name, variable.type)}
                     className="h-24 bg-white dark:bg-neutral-950/50 border-neutral-200 dark:border-neutral-800 focus:ring-indigo-500/30"
                   />
                 ) : variable.type === "select" && variable.options?.length ? (
                   <Select
-                    value={variableValues[variable.name] ?? variable.default ?? ""}
+                    value={Object.hasOwn(variableValues, variable.name) ? variableValues[variable.name] : variable.default ?? ""}
                     onValueChange={(value) => updateVariable(variable.name, value)}
                   >
                     <SelectTrigger id={`var-${variable.name}`} className="bg-white dark:bg-neutral-950/50 border-neutral-200 dark:border-neutral-800 h-11">
@@ -348,9 +380,9 @@ export function PromptDetailModal({
                 ) : (
                   <Input
                     id={`var-${variable.name}`}
-                    value={variableValues[variable.name] ?? variable.default ?? ""}
+                    value={Object.hasOwn(variableValues, variable.name) ? variableValues[variable.name] : variable.default ?? ""}
                     onChange={(e) => updateVariable(variable.name, e.target.value)}
-                    placeholder={getVariablePlaceholder(variable.name, variable.type)}
+                    placeholder={variable.default ?? getVariablePlaceholder(variable.name, variable.type)}
                     className="h-11 bg-white dark:bg-neutral-950/50 border-neutral-200 dark:border-neutral-800 focus:ring-indigo-500/30"
                   />
                 )}
@@ -375,10 +407,13 @@ export function PromptDetailModal({
         <Label htmlFor="context" className="text-sm font-bold text-neutral-900 dark:text-white">
           Additional Context <span className="text-neutral-400 font-normal ml-1">(Optional)</span>
         </Label>
-        <Textarea
+        <PromptTextInput
+          key={prompt.id}
           id="context"
+          label="Additional Context"
           value={context}
-          onChange={(e) => setContext(e.target.value)}
+          onChange={setContext}
+          onReadStateChange={handleFileReadState}
           placeholder="Paste code, file contents, or other context to append..."
           className="h-28 font-mono bg-neutral-50 dark:bg-black/20 border-neutral-200 dark:border-neutral-800 focus:ring-indigo-500/30"
         />
@@ -461,6 +496,7 @@ export function PromptDetailModal({
           <motion.div whileHover={{ scale: 1.01 }} whileTap={{ scale: 0.98 }}>
             <Button
               onClick={handleCopy}
+              disabled={readingFiles}
               size="lg"
               className={cn(
                 "w-full font-bold transition-all duration-300 relative overflow-hidden",
@@ -508,6 +544,7 @@ export function PromptDetailModal({
             <Button
               variant="outline"
               onClick={handleInstall}
+              disabled={installing || readingFiles}
               className="h-12 font-bold rounded-xl flex-1 border-2"
             >
               <Terminal className="w-4 h-4 mr-2" />
@@ -516,6 +553,7 @@ export function PromptDetailModal({
             <Button
               variant="outline"
               onClick={handleDownload}
+              disabled={readingFiles}
               className="h-12 font-bold rounded-xl flex-1 border-2"
             >
               <Download className="w-4 h-4 mr-2" />
@@ -562,6 +600,12 @@ export function PromptDetailModal({
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && handleClose()}>
       <DialogContent 
         size="xl" 
+        onCloseAutoFocus={(event) => {
+          if (returnFocusTo?.isConnected) {
+            event.preventDefault();
+            returnFocusTo.focus();
+          }
+        }}
         className={cn(
           "max-h-[90vh] overflow-hidden flex flex-col border-2 p-0 perspective-1000",
           "bg-white/90 dark:bg-neutral-900/90 backdrop-blur-2xl",

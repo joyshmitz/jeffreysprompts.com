@@ -5,25 +5,26 @@
  * Requires authentication and premium subscription.
  */
 
-import { atomicWriteFileSync } from "../lib/utils";
+import { atomicWriteFileSync, shouldOutputJson, writeJsonStdout } from "../lib/utils";
 import chalk from "chalk";
 import boxen from "boxen";
 import ora from "ora";
-import { apiClient, isAuthError, isPermissionError } from "../lib/api-client";
+import { loadRegistry } from "../lib/registry-loader";
+import { loadPremiumLibrary, PremiumLibraryError } from "../lib/premium-library";
 import { isLoggedIn, getCurrentUser } from "../lib/credentials";
-import { shouldOutputJson } from "../lib/utils";
 import {
   type SyncedPrompt,
   type SyncMeta,
   getLibraryDir,
-  getLibraryPath,
+  getLibraryReadPath,
   getMetaPath,
   readOfflineLibrary,
   readSyncMeta,
+  writeOfflineLibrarySnapshot,
+  getLibraryAccount,
   formatSyncAge,
   acquireSyncLock,
   releaseSyncLock,
-  parseSyncedPromptArray,
 } from "../lib/offline";
 
 export interface SyncOptions {
@@ -32,45 +33,71 @@ export interface SyncOptions {
   json?: boolean;
 }
 
-interface SyncResponse {
-  prompts: SyncedPrompt[];
-  total: number;
-  last_modified: string;
-}
+export type VaultCompatAction = "sync" | "status" | string | undefined;
 
 function writeMeta(meta: SyncMeta): void {
   const content = JSON.stringify(meta, null, 2);
   atomicWriteFileSync(getMetaPath(), content);
 }
 
-function writeLibrary(prompts: SyncedPrompt[]): void {
-  const content = JSON.stringify(prompts, null, 2);
-  atomicWriteFileSync(getLibraryPath(), content);
+function writeJson(payload: Record<string, unknown>): Promise<void> {
+  return writeJsonStdout(payload, true);
 }
 
-function writeJson(payload: Record<string, unknown>): void {
-  console.log(JSON.stringify(payload, null, 2));
+function writeJsonError(code: string, message: string, extra: Record<string, unknown> = {}): Promise<void> {
+  return writeJson({ error: true, code, message, ...extra });
 }
 
-function writeJsonError(code: string, message: string, extra: Record<string, unknown> = {}): void {
-  writeJson({ error: true, code, message, ...extra });
+function isProcessExitSignal(error: unknown): boolean {
+  return error instanceof Error && /^process\.exit\(\d+\)$/.test(error.message);
+}
+
+function summarizePromptChanges(
+  existing: SyncedPrompt[],
+  incoming: SyncedPrompt[]
+): { changedPrompts: number; newPrompts: number; removedPrompts: number } {
+  const existingById = new Map(existing.map((prompt) => [prompt.id, prompt]));
+  const incomingIds = new Set(incoming.map((prompt) => prompt.id));
+  let changedCount = 0;
+  let newCount = 0;
+  let removedCount = 0;
+
+  for (const prompt of incoming) {
+    const previous = existingById.get(prompt.id);
+    if (!previous) {
+      newCount += 1;
+      changedCount += 1;
+    } else if (JSON.stringify(previous) !== JSON.stringify(prompt)) {
+      changedCount += 1;
+    }
+  }
+
+  for (const prompt of existing) {
+    if (!incomingIds.has(prompt.id)) {
+      removedCount += 1;
+      changedCount += 1;
+    }
+  }
+
+  return { changedPrompts: changedCount, newPrompts: newCount, removedPrompts: removedCount };
 }
 
 /**
  * Show sync status
  */
 async function showStatus(options: SyncOptions): Promise<void> {
-  const meta = readSyncMeta();
-  const prompts = readOfflineLibrary();
+  const account = await getLibraryAccount();
+  const meta = readSyncMeta(process.env, account);
+  const prompts = readOfflineLibrary(process.env, account);
   const user = await getCurrentUser();
   const loggedIn = await isLoggedIn();
 
   if (shouldOutputJson(options)) {
-    writeJson({
+    await writeJson({
       synced: meta !== null,
       lastSync: meta?.lastSync ?? null,
       promptCount: prompts.length,
-      libraryPath: getLibraryPath(),
+      libraryPath: getLibraryReadPath(process.env, account),
       authenticated: loggedIn,
       user: user ? { email: user.email, tier: user.tier } : null,
     });
@@ -129,7 +156,7 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
   const loggedIn = await isLoggedIn();
   if (!loggedIn) {
     if (shouldOutputJson(options)) {
-      writeJsonError("not_authenticated", "Please log in to sync your library", {
+      await writeJsonError("not_authenticated", "Please log in to sync your library", {
         hint: "Run 'jfp login' to sign in",
       });
     } else {
@@ -143,7 +170,7 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
   const user = await getCurrentUser();
   if (user && user.tier !== "premium") {
     if (shouldOutputJson(options)) {
-      writeJsonError("requires_premium", "Library sync requires a premium subscription", {
+      await writeJsonError("requires_premium", "Library sync requires a premium subscription", {
         tier: user.tier,
       });
     } else {
@@ -153,164 +180,92 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
     process.exit(1);
   }
 
-  // Step 3: Acquire sync lock to prevent concurrent sync operations
+  // Step 3: Serialize syncs with saves before reading the remote snapshot.
   if (!acquireSyncLock()) {
     if (shouldOutputJson(options)) {
-      writeJsonError("sync_in_progress", "Another sync operation is in progress. Please wait and try again.");
+      await writeJsonError("sync_in_progress", "Another library save or sync is in progress. Please wait and try again.");
     } else {
-      console.error(chalk.yellow("Another sync operation is in progress. Please wait and try again."));
+      console.error(chalk.yellow("Another library save or sync is in progress. Please wait and try again."));
     }
     process.exit(1);
   }
 
-  // Step 4: Get current meta for incremental sync (unless --force)
-  const meta = options.force ? null : readSyncMeta();
+  // Step 4: Fetch the canonical prompt listing and refresh the local snapshot.
   const spinner = shouldOutputJson(options) ? null : ora("Syncing library...").start();
 
   try {
-    // Build query params for incremental sync
-    const params = new URLSearchParams();
-    if (meta?.lastSync && !options.force) {
-      params.set("since", meta.lastSync);
+    const account = await getLibraryAccount();
+    if (!account) throw new PremiumLibraryError("Please log in to sync your library.", 401);
+    const registry = await loadRegistry(process.env, { includeAccountCache: false });
+    const incomingPrompts = await loadPremiumLibrary({ registry: registry.prompts });
+    if (account !== await getLibraryAccount()) {
+      throw new PremiumLibraryError("The signed-in account changed during sync. Run 'jfp sync' again.", 409, "invalid_response");
     }
 
-    const endpoint = `/cli/sync${params.toString() ? `?${params}` : ""}`;
-    const response = await apiClient.get<SyncResponse>(endpoint);
-
-    if (!response.ok) {
-      spinner?.fail("Sync failed");
-
-      // Handle auth errors
-      if (isAuthError(response)) {
-        releaseSyncLock();
-        if (shouldOutputJson(options)) {
-          writeJsonError("session_expired", "Your session has expired. Please log in again.", {
-            hint: "Run 'jfp login' to sign in",
-          });
-        } else {
-          console.error(chalk.yellow("Your session has expired. Please log in again."));
-          console.log(chalk.dim("Run 'jfp login' to sign in"));
-        }
-        process.exit(1);
-      }
-
-      // Handle permission errors
-      if (isPermissionError(response)) {
-        releaseSyncLock();
-        if (shouldOutputJson(options)) {
-          writeJsonError("requires_premium", "Library sync requires a premium subscription");
-        } else {
-          console.error(chalk.yellow("Library sync requires a premium subscription"));
-          console.log(chalk.dim("Visit https://pro.jeffreysprompts.com/pricing to upgrade"));
-        }
-        process.exit(1);
-      }
-
-      // Other errors
-      releaseSyncLock();
-      if (shouldOutputJson(options)) {
-        writeJsonError("sync_failed", response.error || "Failed to sync library");
-      } else {
-        console.error(chalk.red("Failed to sync:"), response.error);
-      }
-      process.exit(1);
-    }
-
-    const data = response.data;
-    if (!data || typeof data !== "object") {
-      spinner?.fail("Sync failed");
-      releaseSyncLock();
-      if (shouldOutputJson(options)) {
-        writeJsonError("invalid_sync_payload", "Sync response payload is invalid.");
-      } else {
-        console.error(chalk.red("Sync failed:"), "Sync response payload is invalid.");
-      }
-      process.exit(1);
-    }
-
-    const parsedIncoming = parseSyncedPromptArray((data as SyncResponse).prompts);
-    if (!parsedIncoming.isArray) {
-      spinner?.fail("Sync failed");
-      releaseSyncLock();
-      if (shouldOutputJson(options)) {
-        writeJsonError("invalid_sync_payload", "Sync response is missing prompts array.");
-      } else {
-        console.error(chalk.red("Sync failed:"), "Sync response is missing prompts array.");
-      }
-      process.exit(1);
-    }
-    if (parsedIncoming.invalidCount > 0) {
-      spinner?.fail("Sync failed");
-      releaseSyncLock();
-      if (shouldOutputJson(options)) {
-        writeJsonError(
-          "invalid_sync_payload",
-          `Sync response contains ${parsedIncoming.invalidCount} invalid prompt(s).`
-        );
-      } else {
-        console.error(
-          chalk.red("Sync failed:"),
-          `Sync response contains ${parsedIncoming.invalidCount} invalid prompt(s).`
-        );
-      }
-      process.exit(1);
-    }
-    const incomingPrompts = parsedIncoming.prompts;
-
-    // Merge with existing prompts for incremental sync
-    let allPrompts: SyncedPrompt[];
-    if (options.force) {
-      allPrompts = incomingPrompts;
-    } else {
-      const existing = readOfflineLibrary();
-      // Create a map of server prompts for efficient lookup
-      const serverPromptMap = new Map(incomingPrompts.map((p) => [p.id, p]));
-      // Update existing prompts with server versions, keep others unchanged
-      const mergedExisting = existing.map((p) => serverPromptMap.get(p.id) ?? p);
-      // Add any new prompts that weren't in existing
-      const existingIds = new Set(existing.map((p) => p.id));
-      const newPrompts = incomingPrompts.filter((p) => !existingIds.has(p.id));
-      allPrompts = [...mergedExisting, ...newPrompts];
-    }
+    const existingPrompts = readOfflineLibrary(process.env, account);
+    const { changedPrompts, newPrompts, removedPrompts } = summarizePromptChanges(
+      existingPrompts,
+      incomingPrompts
+    );
 
     // Save to local cache
-    const syncedAt =
-      typeof (data as SyncResponse).last_modified === "string" &&
-      (data as SyncResponse).last_modified.trim()
-        ? (data as SyncResponse).last_modified
-        : new Date().toISOString();
-    writeLibrary(allPrompts);
+    const syncedAt = new Date().toISOString();
+    writeOfflineLibrarySnapshot({
+      schemaVersion: 2,
+      prompts: incomingPrompts,
+      completeScopes: ["mine", "saved", "pack"],
+      lastSync: syncedAt,
+      account,
+    });
     writeMeta({
       lastSync: syncedAt,
-      promptCount: allPrompts.length,
-      version: "1.0.0",
+      promptCount: incomingPrompts.length,
+      version: "2.0.0",
     });
 
     spinner?.succeed("Library synced");
 
     if (shouldOutputJson(options)) {
-      writeJson({
+      await writeJson({
         synced: true,
-        newPrompts: incomingPrompts.length,
-        totalPrompts: allPrompts.length,
+        changedPrompts,
+        newPrompts,
+        removedPrompts,
+        totalPrompts: incomingPrompts.length,
+        expectedTotal: incomingPrompts.length,
+        minePrompts: incomingPrompts.filter((prompt) => prompt.sources?.includes("mine")).length,
+        savedPrompts: incomingPrompts.filter((prompt) => prompt.sources?.includes("saved")).length,
         force: options.force ?? false,
         syncedAt,
       });
     } else {
       if (options.force) {
-        console.log(chalk.green(`\nDownloaded ${allPrompts.length} prompts to local library`));
-      } else if (incomingPrompts.length === 0) {
+        console.log(chalk.green(`\nDownloaded ${incomingPrompts.length} prompts to local library`));
+      } else if (changedPrompts === 0) {
         console.log(chalk.dim("\nLibrary is already up to date"));
+      } else if (removedPrompts > 0) {
+        console.log(
+          chalk.green(
+            `\nSynced ${changedPrompts} changed prompts (${removedPrompts} removed, ${incomingPrompts.length} total)`
+          )
+        );
       } else {
-        console.log(chalk.green(`\nSynced ${incomingPrompts.length} prompts (${allPrompts.length} total)`));
+        console.log(chalk.green(`\nSynced ${changedPrompts} changed prompts (${incomingPrompts.length} total)`));
       }
       console.log(chalk.dim(`Location: ${getLibraryDir()}`));
     }
   } catch (err) {
+    if (isProcessExitSignal(err)) throw err;
+
     spinner?.fail("Sync failed");
     releaseSyncLock();
     if (shouldOutputJson(options)) {
-      writeJsonError("sync_failed", err instanceof Error ? err.message : "Unknown error");
+      await writeJsonError(
+        err instanceof PremiumLibraryError && err.status === 401 ? "session_expired"
+          : err instanceof PremiumLibraryError && err.status === 403 ? "requires_premium"
+          : err instanceof PremiumLibraryError && err.code === "invalid_response" ? "invalid_sync_payload" : "sync_failed",
+        err instanceof Error ? err.message : "Unknown error"
+      );
     } else {
       console.error(chalk.red("Sync failed:"), err instanceof Error ? err.message : err);
     }
@@ -319,4 +274,29 @@ export async function syncCommand(options: SyncOptions = {}): Promise<void> {
 
   // Release the lock on success
   releaseSyncLock();
+}
+
+export async function vaultSyncCompatCommand(
+  action: VaultCompatAction,
+  options: SyncOptions = {}
+): Promise<void> {
+  if (action === "sync") {
+    return syncCommand(options);
+  }
+
+  if (action === "status") {
+    return syncCommand({ ...options, status: true });
+  }
+
+  const message =
+    action === undefined
+      ? "The vault command namespace is obsolete. Run 'jfp sync' to refresh your local prompt cache."
+      : `The vault ${action} command is not available in this CLI build. Run 'jfp sync' to refresh your local prompt cache.`;
+
+  if (shouldOutputJson(options)) {
+    await writeJsonError("deprecated_command", message, { replacement: "jfp sync" });
+  } else {
+    console.error(chalk.yellow(message));
+  }
+  process.exit(1);
 }

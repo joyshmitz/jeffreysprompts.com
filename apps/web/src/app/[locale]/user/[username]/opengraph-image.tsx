@@ -1,4 +1,6 @@
 import { ImageResponse } from "next/og";
+import { getPublicProfile } from "@/lib/profile/profile-store";
+import { isValidUsername } from "@/lib/username";
 
 export const runtime = "edge";
 export const alt = "User Profile";
@@ -8,19 +10,6 @@ export const size = {
 };
 export const contentType = "image/png";
 
-// Mock user data - same as page.tsx (in production, both would use shared API)
-const MOCK_USERS: Record<string, { displayName: string; bio: string | null; stats: { prompts: number; packs: number; skills: number } }> = {
-  jeffreyemanuel: {
-    displayName: "Jeffrey Emanuel",
-    bio: "Creator of JeffreysPrompts. Building tools for AI-native workflows.",
-    stats: { prompts: 42, packs: 3, skills: 8 },
-  },
-  demo_user: {
-    displayName: "Demo User",
-    bio: "Just exploring the platform!",
-    stats: { prompts: 5, packs: 0, skills: 2 },
-  },
-};
 
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -38,12 +27,13 @@ function getInitials(name: string): string {
     .slice(0, 2) || "?";
 }
 
-export default function UserOpenGraphImage({
+export default async function UserOpenGraphImage({
   params,
 }: {
-  params: { username: string };
+  params: Promise<{ username: string }>;
 }) {
-  const user = MOCK_USERS[params.username];
+  const { username } = await params;
+  const user = isValidUsername(username) ? getPublicProfile(username) : null;
   const displayName = user?.displayName ?? "User Not Found";
   const bio = user?.bio ? truncate(user.bio, 160) : "View prompts and collections on JeffreysPrompts.";
   const initials = getInitials(displayName);
@@ -67,6 +57,7 @@ export default function UserOpenGraphImage({
         {/* Header */}
         <div
           style={{
+            display: "flex",
             fontSize: 24,
             fontWeight: 600,
             letterSpacing: "-0.02em",
@@ -101,6 +92,7 @@ export default function UserOpenGraphImage({
           <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
             <div
               style={{
+                display: "flex",
                 fontSize: 52,
                 fontWeight: 700,
                 lineHeight: 1.1,
@@ -111,6 +103,7 @@ export default function UserOpenGraphImage({
             </div>
             <div
               style={{
+                display: "flex",
                 fontSize: 24,
                 color: "#e2e8f0",
                 maxWidth: 700,
@@ -132,16 +125,19 @@ export default function UserOpenGraphImage({
             color: "#94a3b8",
           }}
         >
-          <span>
-            <span style={{ fontWeight: 600, color: "#e2e8f0" }}>{stats.prompts}</span> prompts
+          <span style={{ display: "flex", gap: 6 }}>
+            <span style={{ display: "flex", fontWeight: 600, color: "#e2e8f0" }}>{stats.prompts}</span>
+            <span style={{ display: "flex" }}>prompts</span>
           </span>
-          <span>
-            <span style={{ fontWeight: 600, color: "#e2e8f0" }}>{stats.packs}</span> packs
+          <span style={{ display: "flex", gap: 6 }}>
+            <span style={{ display: "flex", fontWeight: 600, color: "#e2e8f0" }}>{stats.packs}</span>
+            <span style={{ display: "flex" }}>packs</span>
           </span>
-          <span>
-            <span style={{ fontWeight: 600, color: "#e2e8f0" }}>{stats.skills}</span> skills
+          <span style={{ display: "flex", gap: 6 }}>
+            <span style={{ display: "flex", fontWeight: 600, color: "#e2e8f0" }}>{stats.skills}</span>
+            <span style={{ display: "flex" }}>skills</span>
           </span>
-          <span style={{ marginLeft: "auto" }}>jeffreysprompts.com</span>
+          <span style={{ display: "flex", marginLeft: "auto" }}>jeffreysprompts.com</span>
         </div>
       </div>
     ),

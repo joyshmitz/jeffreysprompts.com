@@ -16,12 +16,12 @@ import {
   Star,
   Eye,
   Sparkles,
-  BookmarkPlus,
   User,
 } from "lucide-react";
 import { Card, CardHeader, CardContent, CardFooter } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { CommunityBookmarkButton } from "./CommunityBookmarkButton";
 import { useToast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 import { trackEvent } from "@/lib/analytics";
@@ -273,19 +273,7 @@ export function CommunityPromptCard({
               </span>
 
               <div className="flex items-center gap-1">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="h-8 w-8 p-0 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    // Save/bookmark functionality
-                    success("Saved to library", prompt.title, { duration: 3000 });
-                  }}
-                  aria-label="Save to library"
-                >
-                  <BookmarkPlus className="w-4 h-4" />
-                </Button>
+                <CommunityBookmarkButton id={prompt.id} compact />
 
                 <Button
                   size="sm"

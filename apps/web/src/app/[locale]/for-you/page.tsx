@@ -9,10 +9,11 @@
  */
 
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLocale } from "next-intl";
 import { ArrowLeft, Sparkles } from "lucide-react";
-import { PromptCard } from "@/components/PromptCard";
-import { PromptDetailModal } from "@/components/PromptDetailModal";
+import { PromptCardPure } from "@/components/PromptCard";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Select,
@@ -22,11 +23,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useBasket } from "@/hooks/use-basket";
+import { useAllRatings } from "@/hooks/useAllRatings";
 import { useLocalStorage } from "@/hooks/useLocalStorage";
+import { localizeHref } from "@/i18n/config";
 import { formatCategoryLabel } from "@/lib/discovery/recommendation-helpers";
 import { getOrCreateLocalUserId, listHistory } from "@/lib/history/client";
 import type { ViewHistoryEntry } from "@/lib/history/types";
-import { categories, prompts } from "@jeffreysprompts/core/prompts/registry";
+import { useRegistry } from "@/contexts/registry-context";
 import {
   getForYouRecommendations,
   type RecommendationPreferences,
@@ -54,6 +57,11 @@ const DEFAULT_PREFERENCES: RecommendationPreferences = {
   excludeCategories: [],
 };
 
+const PromptDetailModal = dynamic(
+  () => import("@/components/PromptDetailModal").then((mod) => mod.PromptDetailModal),
+  { ssr: false }
+);
+
 function getCutoffMs(timeframe: Timeframe): number | null {
   if (timeframe === "all") return null;
   const days = timeframe === "7d" ? 7 : 30;
@@ -70,7 +78,10 @@ function filterHistoryByTimeframe(entries: ViewHistoryEntry[], timeframe: Timefr
 }
 
 export default function ForYouPage() {
-  const { items: basketItems } = useBasket();
+  const locale = useLocale();
+  const { categories, prompts, promptsMap: promptMap } = useRegistry();
+  const { items: basketItems, addItem } = useBasket();
+  const { summaries: ratingSummaries } = useAllRatings();
   const [preferences] = useLocalStorage<RecommendationPreferences>(
     PREFERENCES_STORAGE_KEY,
     DEFAULT_PREFERENCES
@@ -81,11 +92,19 @@ export default function ForYouPage() {
   const [loading, setLoading] = useState(true);
   const [historyItems, setHistoryItems] = useState<ViewHistoryEntry[]>([]);
 
-  const [selectedPrompt, setSelectedPrompt] = useState<Prompt | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedPrompt = selectedId ? promptMap.get(selectedId) ?? null : null;
   const [modalOpen, setModalOpen] = useState(false);
   const modalCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const promptMap = useMemo(() => new Map(prompts.map((prompt) => [prompt.id, prompt])), []);
+  const basketSet = useMemo(() => new Set(basketItems), [basketItems]);
+
+  const handleAddToBasket = useCallback(
+    (prompt: Prompt) => {
+      addItem(prompt.id);
+    },
+    [addItem]
+  );
 
   const loadHistory = useCallback(async () => {
     const userId = getOrCreateLocalUserId();
@@ -141,10 +160,11 @@ export default function ForYouPage() {
     return signals;
   }, [basketItems, promptMap]);
 
+  const activeCategory = categories.some(value => value === category) ? category : "all";
   const candidatePrompts = useMemo(() => {
-    if (category === "all") return prompts;
-    return prompts.filter((prompt) => prompt.category === category);
-  }, [category]);
+    if (activeCategory === "all") return prompts;
+    return prompts.filter((prompt) => prompt.category === activeCategory);
+  }, [activeCategory, prompts]);
 
   const recommendations = useMemo((): RecommendationResult[] => {
     if (loading) return [];
@@ -166,7 +186,8 @@ export default function ForYouPage() {
   }, [preferences]);
 
   const handlePromptClick = useCallback((prompt: Prompt) => {
-    setSelectedPrompt(prompt);
+    if (modalCloseTimerRef.current) clearTimeout(modalCloseTimerRef.current);
+    setSelectedId(prompt.id);
     setModalOpen(true);
   }, []);
 
@@ -177,7 +198,7 @@ export default function ForYouPage() {
       clearTimeout(modalCloseTimerRef.current);
     }
     modalCloseTimerRef.current = setTimeout(() => {
-      setSelectedPrompt(null);
+      setSelectedId(null);
       modalCloseTimerRef.current = null;
     }, 200);
   }, []);
@@ -209,7 +230,7 @@ export default function ForYouPage() {
       <div className="border-b border-border/60 bg-white dark:bg-neutral-900">
         <div className="container-wide py-10">
           <Link
-            href="/"
+            href={localizeHref(locale, "/")}
             className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -232,13 +253,13 @@ export default function ForYouPage() {
 
             <div className="flex items-center gap-3">
               <Link
-                href="/settings/recommendations"
+                href={localizeHref(locale, "/settings/recommendations")}
                 className="text-sm text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white transition-colors"
               >
                 Tune feed
               </Link>
               <Link
-                href="/history"
+                href={localizeHref(locale, "/history")}
                 className="hidden sm:inline text-sm text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white transition-colors"
               >
                 View history
@@ -272,7 +293,7 @@ export default function ForYouPage() {
 
             <div className="space-y-2">
               <div className="text-xs font-medium text-muted-foreground">Category</div>
-              <Select value={category} onValueChange={setCategory}>
+              <Select value={activeCategory} onValueChange={setCategory}>
                 <SelectTrigger>
                   <SelectValue placeholder="All categories" />
                 </SelectTrigger>
@@ -313,8 +334,11 @@ export default function ForYouPage() {
           <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {recommendations.map((result, index) => (
               <div key={result.prompt.id} className="space-y-2">
-                <PromptCard
+                <PromptCardPure
                   prompt={result.prompt}
+                  ratingSummary={ratingSummaries[result.prompt.id] ?? null}
+                  inBasket={basketSet.has(result.prompt.id)}
+                  onAddToBasket={handleAddToBasket}
                   index={index}
                   onClick={handlePromptClick}
                 />
@@ -329,7 +353,7 @@ export default function ForYouPage() {
         )}
       </div>
 
-      <PromptDetailModal prompt={selectedPrompt} open={modalOpen} onClose={handleModalClose} />
+      <PromptDetailModal prompt={selectedPrompt} open={modalOpen && selectedPrompt !== null} onClose={handleModalClose} />
     </div>
   );
 }

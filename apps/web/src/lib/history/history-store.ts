@@ -9,6 +9,7 @@ const STORE_KEY = "__jfp_view_history_store__";
 const DEDUPE_WINDOW_MS = 5 * 60 * 1000;
 const HISTORY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 60 * 1000; // Only prune once per minute per user
+const MAX_USERS_IN_MEMORY = 10_000; // Bound memory to prevent DoS
 
 // Track last prune time per user to avoid O(n) scan on every call
 const lastPruneTime = new Map<string, number>();
@@ -32,12 +33,35 @@ function getStore(): HistoryStore {
 
 function touchEntry(store: HistoryStore, userId: string, entryId: string) {
   const list = store.entriesByUser.get(userId) ?? [];
-  store.entriesByUser.set(userId, [entryId, ...list.filter((id) => id !== entryId)]);
+  const nextEntries = [entryId, ...list.filter((id) => id !== entryId)];
+  // Reinsert the user bucket so Map iteration order reflects recent activity.
+  store.entriesByUser.delete(userId);
+  store.entriesByUser.set(userId, nextEntries);
 }
 
 function safeDateMs(value: string): number | null {
   const ms = new Date(value).getTime();
   return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Enforce a strict upper bound on the number of users tracked in memory
+ * to prevent Out-Of-Memory (OOM) Denial of Service attacks from bots
+ * that continuously hit endpoints without sending back the visitor cookie.
+ */
+function evictOldestUsersIfNeeded(store: HistoryStore): void {
+  if (store.entriesByUser.size <= MAX_USERS_IN_MEMORY) return;
+
+  // Since Maps maintain insertion order, the first keys are the oldest.
+  // We remove the oldest 10% to amortize the cost.
+  const numToRemove = Math.ceil(MAX_USERS_IN_MEMORY * 0.1);
+  let removedCount = 0;
+
+  for (const userId of store.entriesByUser.keys()) {
+    clearHistory(userId); // This correctly deletes from both entries and entriesByUser
+    removedCount++;
+    if (removedCount >= numToRemove) break;
+  }
 }
 
 /**
@@ -49,6 +73,8 @@ function safeDateMs(value: string): number | null {
  * the end and are cleaned up periodically.
  */
 function pruneUserHistory(store: HistoryStore, userId: string, force = false) {
+  evictOldestUsersIfNeeded(store);
+
   const now = Date.now();
   const entries = store.entriesByUser.get(userId);
 
@@ -165,6 +191,7 @@ export function recordView(input: {
 
   store.entries.set(entry.id, entry);
   touchEntry(store, input.userId, entry.id);
+  evictOldestUsersIfNeeded(store);
 
   return entry;
 }

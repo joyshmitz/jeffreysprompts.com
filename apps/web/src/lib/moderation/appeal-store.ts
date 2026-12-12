@@ -57,9 +57,11 @@ interface AppealStore {
   appealsByAction: Map<string, string>;
   appealsByUser: Map<string, string[]>;
   order: string[];
+  reviewsInFlight?: Set<string>;
 }
 
 const STORE_KEY = "__jfp_moderation_appeal_store__";
+const MAX_APPEALS_IN_MEMORY = 50000;
 
 function getStore(): AppealStore {
   const globalStore = globalThis as typeof globalThis & {
@@ -80,6 +82,24 @@ function getStore(): AppealStore {
 
 function touchAppeal(store: AppealStore, appealId: string) {
   store.order = [appealId, ...store.order.filter((id) => id !== appealId)];
+}
+
+function evictOldestAppealsIfNeeded(store: AppealStore): void {
+  if (store.appeals.size <= MAX_APPEALS_IN_MEMORY) return;
+
+  const numToRemove = Math.ceil(MAX_APPEALS_IN_MEMORY * 0.1);
+  for (let i = 0; i < numToRemove; i++) {
+    const oldestId = store.order.pop();
+    if (oldestId) {
+      const appeal = store.appeals.get(oldestId);
+      if (appeal) {
+        store.appealsByAction.delete(appeal.actionId);
+        // We'll leave appealsByUser dangling array entries as they are just strings
+        // and a full cleanup scan would be O(N) over users.
+      }
+      store.appeals.delete(oldestId);
+    }
+  }
 }
 
 function createAppealAccessToken(): string {
@@ -118,16 +138,26 @@ export function canAppealAction(actionId: string, actionCreatedAt: string): {
 
 export function createAppeal(input: {
   actionId: string;
+  actionCreatedAt?: string;
   userId: string;
   userEmail?: string | null;
   userName?: string | null;
   explanation: string;
 }): ModerationAppeal | { error: string } {
   const store = getStore();
+  evictOldestAppealsIfNeeded(store);
 
   // Check if appeal already exists
   if (store.appealsByAction.has(input.actionId)) {
     return { error: "An appeal has already been submitted for this action" };
+  }
+
+  // Enforce submission window if actionCreatedAt is provided
+  if (input.actionCreatedAt) {
+    const check = canAppealAction(input.actionId, input.actionCreatedAt);
+    if (!check.canAppeal) {
+      return { error: check.reason ?? "Cannot appeal this action" };
+    }
   }
 
   const now = new Date();
@@ -166,6 +196,18 @@ export function createAppeal(input: {
 export function getAppeal(appealId: string): ModerationAppeal | null {
   const store = getStore();
   return store.appeals.get(appealId) ?? null;
+}
+
+/**
+ * Serialize a review while the route awaits durable action storage. Appeals
+ * currently live in this same process; every HTTP review uses this guard.
+ */
+export function beginAppealReview(appealId: string): (() => void) | null {
+  const store = getStore();
+  const reviews = store.reviewsInFlight ??= new Set<string>();
+  if (reviews.has(appealId)) return null;
+  reviews.add(appealId);
+  return () => { reviews.delete(appealId); };
 }
 
 export function getAppealByActionId(actionId: string): ModerationAppeal | null {

@@ -11,6 +11,7 @@ const RegistryConfigSchema = z.object({
   url: z.string().url().optional(),
   remote: z.string().url().optional(),
   manifestUrl: z.string().url().optional(),
+  verifyIntegrity: z.boolean().optional(),
   cachePath: z.string().optional(),
   metaPath: z.string().optional(),
   autoRefresh: z.boolean().optional(),
@@ -67,6 +68,7 @@ export interface JfpConfig {
     url: string;
     remote: string;
     manifestUrl: string;
+    verifyIntegrity?: boolean;
     cachePath: string;
     metaPath: string;
     autoRefresh: boolean;
@@ -104,32 +106,48 @@ export interface JfpConfig {
 }
 
 // Allow overriding home directory for testing via JFP_HOME env var
-export function getHomeDir(): string {
-  return process.env.JFP_HOME || homedir();
+export function getHomeDir(env = process.env): string {
+  return env.JFP_HOME || env.HOME || homedir();
 }
 
-// Dynamic config directory (respects JFP_HOME env var)
-export function getConfigDir(): string {
-  return join(getHomeDir(), ".config", "jfp");
+// Dynamic config directory (respects JFP_HOME/XDG_CONFIG_HOME env vars)
+export function getConfigDir(env = process.env): string {
+  const configHome = env.XDG_CONFIG_HOME || join(getHomeDir(env), ".config");
+  return join(configHome, "jfp");
 }
 
-function getConfigFile(): string {
-  return join(getConfigDir(), "config.json");
+function getConfigFile(env = process.env): string {
+  return join(getConfigDir(env), "config.json");
 }
 
 const DEFAULT_REGISTRY_URL = "https://jeffreysprompts.com/api/prompts";
 const DEFAULT_CACHE_TTL = 3600;
 
-// Create default config with dynamic paths (respects JFP_HOME env var)
-export function createDefaultConfig(): JfpConfig {
-  const configDir = getConfigDir();
-  const home = getHomeDir();
+function storedRegistryUrl(
+  registry?: Partial<JfpConfig["registry"]>,
+  fallback = DEFAULT_REGISTRY_URL,
+): string {
+  // Both names have been exposed by `config set`. Older writes could leave
+  // the other name at its default; retain the custom URL in that case. If
+  // both are custom and disagree, remote remains authoritative as before.
+  if (registry?.url && (!registry.remote || registry.remote === DEFAULT_REGISTRY_URL)) {
+    return registry.url;
+  }
+  return registry?.remote ?? fallback;
+}
+
+// Create default config with dynamic paths (respects JFP_HOME/XDG_CONFIG_HOME env vars)
+export function createDefaultConfig(env = process.env): JfpConfig {
+  const configDir = getConfigDir(env);
+  const home = getHomeDir(env);
+  const userConfigDir = env.XDG_CONFIG_HOME || join(home, ".config");
 
   return {
     registry: {
       url: DEFAULT_REGISTRY_URL,
       remote: DEFAULT_REGISTRY_URL,
       manifestUrl: "https://jeffreysprompts.com/registry.manifest.json",
+      verifyIntegrity: false,
       cachePath: join(configDir, "registry.json"),
       metaPath: join(configDir, "registry.meta.json"),
       autoRefresh: true,
@@ -144,7 +162,7 @@ export function createDefaultConfig(): JfpConfig {
       latestKnownVersion: null,
     },
     skills: {
-      personalDir: join(home, ".config", "claude", "skills"),
+      personalDir: join(userConfigDir, "claude", "skills"),
       projectDir: ".claude/skills",
       preferProject: false,
     },
@@ -176,10 +194,10 @@ function parseEnvNumber(value: string | undefined): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function applyEnvOverrides(config: JfpConfig): JfpConfig {
-  const registryUrl = process.env.JFP_REGISTRY_URL;
-  const cacheTtl = parseEnvNumber(process.env.JFP_CACHE_TTL);
-  const noColor = process.env.JFP_NO_COLOR;
+function applyEnvOverrides(config: JfpConfig, env = process.env): JfpConfig {
+  const registryUrl = env.JFP_REGISTRY_URL;
+  const cacheTtl = parseEnvNumber(env.JFP_CACHE_TTL);
+  const noColor = env.JFP_NO_COLOR;
 
   return {
     ...config,
@@ -196,9 +214,9 @@ function applyEnvOverrides(config: JfpConfig): JfpConfig {
   };
 }
 
-export function loadStoredConfig(): JfpConfig {
-  const configFile = getConfigFile();
-  const defaultConfig = createDefaultConfig();
+export function loadStoredConfig(env = process.env, options: { strict?: boolean } = {}): JfpConfig {
+  const configFile = getConfigFile(env);
+  const defaultConfig = createDefaultConfig(env);
 
   if (!existsSync(configFile)) {
     return defaultConfig;
@@ -207,22 +225,55 @@ export function loadStoredConfig(): JfpConfig {
     const raw = readFileSync(configFile, "utf-8");
     const jsonParsed = JSON.parse(raw);
 
-    // Validate with Zod schema - invalid fields are stripped, valid fields are kept
-    const validated = PartialConfigSchema.safeParse(jsonParsed);
-    if (!validated.success) {
-      // Log validation errors in debug mode
-      if (process.env.JFP_DEBUG) {
-        console.warn("[Config] Validation errors:", validated.error.flatten());
-      }
-      // Fall back to defaults for invalid config
-      return defaultConfig;
+    // Long-lived readers must not enable default network access or change
+    // directories because they observed a partially written configuration.
+    if (options.strict) PartialConfigSchema.parse(jsonParsed);
+
+    // Validate sections independently so one error doesn't nuke the whole config
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const parsed: any = {};
+    
+    if (jsonParsed.registry) {
+      const res = RegistryConfigSchema.safeParse(jsonParsed.registry);
+      if (res.success) parsed.registry = res.data;
+      else if (env.JFP_DEBUG) console.warn("[Config] registry errors:", res.error.flatten());
+    }
+    if (jsonParsed.updates) {
+      const res = UpdatesConfigSchema.safeParse(jsonParsed.updates);
+      if (res.success) parsed.updates = res.data;
+      else if (env.JFP_DEBUG) console.warn("[Config] updates errors:", res.error.flatten());
+    }
+    if (jsonParsed.skills) {
+      const res = SkillsConfigSchema.safeParse(jsonParsed.skills);
+      if (res.success) parsed.skills = res.data;
+      else if (env.JFP_DEBUG) console.warn("[Config] skills errors:", res.error.flatten());
+    }
+    if (jsonParsed.output) {
+      const res = OutputConfigSchema.safeParse(jsonParsed.output);
+      if (res.success) parsed.output = res.data;
+      else if (env.JFP_DEBUG) console.warn("[Config] output errors:", res.error.flatten());
+    }
+    if (jsonParsed.localPrompts) {
+      const res = LocalPromptsConfigSchema.safeParse(jsonParsed.localPrompts);
+      if (res.success) parsed.localPrompts = res.data;
+      else if (env.JFP_DEBUG) console.warn("[Config] localPrompts errors:", res.error.flatten());
+    }
+    if (jsonParsed.analytics) {
+      const res = AnalyticsConfigSchema.safeParse(jsonParsed.analytics);
+      if (res.success) parsed.analytics = res.data;
+      else if (env.JFP_DEBUG) console.warn("[Config] analytics errors:", res.error.flatten());
+    }
+    if (jsonParsed.budgets) {
+      const res = BudgetsConfigSchema.safeParse(jsonParsed.budgets);
+      if (res.success) parsed.budgets = res.data;
+      else if (env.JFP_DEBUG) console.warn("[Config] budgets errors:", res.error.flatten());
     }
 
-    const parsed = validated.data;
+    const registryUrl = storedRegistryUrl(parsed.registry);
     const merged: JfpConfig = {
       ...defaultConfig,
       ...parsed,
-      registry: { ...defaultConfig.registry, ...parsed.registry },
+      registry: { ...defaultConfig.registry, ...parsed.registry, url: registryUrl, remote: registryUrl },
       updates: { ...defaultConfig.updates, ...parsed.updates },
       skills: { ...defaultConfig.skills, ...parsed.skills },
       output: { ...defaultConfig.output, ...parsed.output },
@@ -231,23 +282,29 @@ export function loadStoredConfig(): JfpConfig {
       budgets: { ...defaultConfig.budgets, ...parsed.budgets },
     };
     return merged;
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     return defaultConfig;
   }
 }
 
-export function loadConfig(): JfpConfig {
-  return applyEnvOverrides(loadStoredConfig());
+export function loadConfig(env = process.env, options: { strict?: boolean } = {}): JfpConfig {
+  return applyEnvOverrides(loadStoredConfig(env, options), env);
 }
 
-export function saveConfig(config: Partial<JfpConfig>): void {
-  const configDir = getConfigDir();
-  const configFile = getConfigFile();
-  const base = loadStoredConfig();
+export function saveConfig(config: Partial<JfpConfig>, env = process.env): void {
+  const configFile = getConfigFile(env);
+  // Reads may fall back to defaults. A partial write must preserve the rest
+  // of the file, including when another CLI version owns an unknown field.
+  const base = loadStoredConfig(env, { strict: true });
+  // Normalize only the supplied endpoints so partial writes can replace the
+  // stored URL, while unrelated settings preserve it. Full/default-spread
+  // callers receive the same compatibility behavior as stored config reads.
+  const registryUrl = storedRegistryUrl(config.registry, base.registry.remote);
   const merged: JfpConfig = {
     ...base,
     ...config,
-    registry: { ...base.registry, ...config.registry },
+    registry: { ...base.registry, ...config.registry, url: registryUrl, remote: registryUrl },
     updates: { ...base.updates, ...config.updates },
     skills: { ...base.skills, ...config.skills },
     output: { ...base.output, ...config.output },
@@ -258,4 +315,10 @@ export function saveConfig(config: Partial<JfpConfig>): void {
   
   const content = JSON.stringify(merged, null, 2);
   atomicWriteFileSync(configFile, content);
+}
+
+export function resetConfig(env = process.env): JfpConfig {
+  const defaults = createDefaultConfig(env);
+  atomicWriteFileSync(getConfigFile(env), JSON.stringify(defaults, null, 2));
+  return defaults;
 }

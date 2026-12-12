@@ -9,10 +9,23 @@
  * - Premium Shimmer Sweep on mount
  * - Terminal streaming preview for agentic feel
  * - Haptic feedback integration
+ * - Ultra-optimized render cycle
  */
 
-import { useState, useCallback, useRef, useEffect, type MouseEvent, type KeyboardEvent } from "react";
-import { motion, AnimatePresence, useReducedMotion, useSpring, useMotionTemplate } from "framer-motion";
+import { useState, useCallback, useRef, useEffect, useMemo, memo, type MouseEvent, type ReactNode } from "react";
+import Link from "next/link";
+import dynamic from "next/dynamic";
+import { useLocale } from "next-intl";
+import { localizeHref } from "@/i18n/config";
+import {
+  motion,
+  AnimatePresence,
+  useReducedMotion,
+  useSpring,
+  useMotionTemplate,
+  useTransform,
+  type MotionValue,
+} from "framer-motion";
 import {
   Copy,
   Check,
@@ -31,17 +44,30 @@ import { useBasket } from "@/hooks/use-basket";
 import { cn } from "@/lib/utils";
 import { trackEvent } from "@/lib/analytics";
 import { copyToClipboard } from "@/lib/clipboard";
+import { getPromptCopyContent } from "@/lib/prompt-copy";
 import type { Prompt, PromptDifficulty } from "@jeffreysprompts/core/prompts/types";
+import type { RatingSummary } from "@/lib/ratings/rating-store";
 import { RatingDisplay } from "@/components/ratings";
 import { useMousePosition } from "@/hooks/useMousePosition";
 import { FeaturedContentBadge } from "@/components/featured/staff-pick-badge";
 import { TerminalStream } from "./TerminalStream";
 
+const PromptDetailModal = dynamic(
+  () => import("./PromptDetailModal").then((module) => module.PromptDetailModal),
+  { ssr: false }
+);
+
 interface PromptCardProps {
   prompt: Prompt;
+  ratingSummary?: RatingSummary | null;
   index?: number;
   onCopy?: (prompt: Prompt) => void;
   onClick?: (prompt: Prompt) => void;
+}
+
+interface PromptCardPureProps extends PromptCardProps {
+  inBasket: boolean;
+  onAddToBasket: (prompt: Prompt) => void;
 }
 
 const difficultyConfig: Record<
@@ -68,51 +94,93 @@ const difficultyConfig: Record<
   },
 };
 
-export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardProps) {
+/**
+ * Isolated visual wrapper that handles 3D tilt without re-rendering children
+ */
+const TiltWrapper = memo(function TiltWrapper({
+  children,
+  enableTilt,
+  rotateX,
+  rotateY,
+}: {
+  children: ReactNode;
+  enableTilt: boolean;
+  rotateX: MotionValue<number>;
+  rotateY: MotionValue<number>;
+}) {
+  if (!enableTilt) {
+    return <div className="h-full">{children}</div>;
+  }
+
+  return (
+    <motion.div
+      style={{
+        rotateX,
+        rotateY,
+        transformStyle: "preserve-3d",
+      }}
+      className="h-full"
+    >
+      {children}
+    </motion.div>
+  );
+});
+
+export const PromptCardPure = memo(function PromptCardPure({
+  prompt,
+  ratingSummary,
+  index = 0,
+  onCopy,
+  onClick,
+  inBasket,
+  onAddToBasket,
+}: PromptCardPureProps) {
   const [copied, setCopied] = useState(false);
+  const [preparationTrigger, setPreparationTrigger] = useState<HTMLButtonElement | null>(null);
   const [isHovered, setIsHovered] = useState(false);
   const prefersReducedMotion = useReducedMotion();
+  const locale = useLocale();
+  const viewLink = useRef<HTMLAnchorElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
-  
-  const { motionPercentageX, motionPercentageY, handleMouseMove, resetMousePosition } = useMousePosition();
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Skip expensive hover effects on touch devices
+  const isTouch = useMemo(() => typeof window !== "undefined" && !window.matchMedia("(hover: hover)").matches, []);
+  const enableTilt = !prefersReducedMotion && !isTouch;
+
+  const { motionPercentageX, motionPercentageY, cacheElementRect, handleMouseMove, resetMousePosition } = useMousePosition();
 
   // Spring configuration for smooth tilt
   const springConfig = { stiffness: 150, damping: 20 };
-  const rotateX = useSpring(0, springConfig);
-  const rotateY = useSpring(0, springConfig);
+  const rotateXBase = useTransform(motionPercentageY, (value) => (value - 50) / -8);
+  const rotateYBase = useTransform(motionPercentageX, (value) => (value - 50) / 8);
+  const rotateX = useSpring(rotateXBase, springConfig);
+  const rotateY = useSpring(rotateYBase, springConfig);
 
   const glowBackground = useMotionTemplate`radial-gradient(circle at ${motionPercentageX}% ${motionPercentageY}%, rgba(99, 102, 241, 0.1), transparent 70%)`;
 
   const { success, error } = useToast();
-  const { addItem, isInBasket } = useBasket();
-  const inBasket = isInBasket(prompt.id);
 
+  // Memoize visible tags to prevent array reallocation
+  const visibleTags = useMemo(() => prompt.tags.slice(0, 3), [prompt.tags]);
+  const hiddenTagCount = prompt.tags.length > 3 ? prompt.tags.length - 3 : 0;
+
+  // Memoize truncated text
+  const previewText = useMemo(() => 
+    prompt.content.length > 200 ? `${prompt.content.slice(0, 200)}...` : prompt.content
+  , [prompt.content]);
+
+  // Clean up copy timer on unmount
   useEffect(() => {
-    if (!isHovered || prefersReducedMotion) {
-      rotateX.set(0);
-      rotateY.set(0);
-      return;
-    }
-
-    const unsubX = motionPercentageX.on("change", () => {
-      const rX = (motionPercentageY.get() - 50) / -8;
-      const rY = (motionPercentageX.get() - 50) / 8;
-      rotateX.set(rX);
-      rotateY.set(rY);
-    });
-    const unsubY = motionPercentageY.on("change", () => {
-      const rX = (motionPercentageY.get() - 50) / -8;
-      const rY = (motionPercentageX.get() - 50) / 8;
-      rotateX.set(rX);
-      rotateY.set(rY);
-    });
-
-    return () => { unsubX(); unsubY(); };
-  }, [isHovered, rotateX, rotateY, motionPercentageX, motionPercentageY, prefersReducedMotion]);
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const handleMouseEnter = useCallback(() => {
+    cacheElementRect(cardRef.current);
     setIsHovered(true);
-  }, []);
+  }, [cacheElementRect]);
 
   const handleMouseLeave = useCallback(() => {
     setIsHovered(false);
@@ -120,9 +188,15 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
   }, [resetMousePosition]);
 
   const handleCopy = useCallback(
-    async (e: MouseEvent) => {
+    async (e: MouseEvent<HTMLButtonElement>) => {
       e.stopPropagation();
-      const result = await copyToClipboard(prompt.content);
+      const content = getPromptCopyContent(prompt);
+      if (content === null) {
+        if (onClick) onClick(prompt);
+        else setPreparationTrigger(e.currentTarget);
+        return;
+      }
+      const result = await copyToClipboard(content);
 
       if (result.success) {
         setCopied(true);
@@ -135,33 +209,28 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
         trackEvent("prompt_copy", { id: prompt.id, source: "card" });
         onCopy?.(prompt);
 
-        setTimeout(() => setCopied(false), 2000);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
       } else {
         error("Failed to copy", "Please try again");
       }
     },
-    [prompt, onCopy, success, error]
+    [prompt, onCopy, onClick, success, error]
   );
 
-  const handleClick = useCallback(() => {
-    onClick?.(prompt);
-  }, [prompt, onClick]);
-
-  const handleKeyDown = useCallback(
-    (e: KeyboardEvent) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        onClick?.(prompt);
-      }
-    },
-    [prompt, onClick]
-  );
+  const handleView = (event: MouseEvent<HTMLAnchorElement>) => {
+    event.stopPropagation();
+    if (onClick && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      onClick(prompt);
+    }
+  };
 
   const handleAddToBasket = useCallback(
     (e: MouseEvent) => {
       e.stopPropagation();
       if (!inBasket) {
-        addItem(prompt.id);
+        onAddToBasket(prompt);
 
         if ("vibrate" in navigator) {
           navigator.vibrate(50);
@@ -171,13 +240,14 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
         trackEvent("basket_add", { id: prompt.id, source: "card" });
       }
     },
-    [prompt, inBasket, addItem, success]
+    [inBasket, onAddToBasket, prompt, success]
   );
 
   const difficulty = prompt.difficulty && difficultyConfig[prompt.difficulty];
   const DifficultyIcon = difficulty?.icon;
 
   return (
+    <>
     <motion.div
       ref={cardRef}
       initial={{ opacity: 0, y: 20 }}
@@ -188,18 +258,11 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
         ease: [0.23, 1, 0.32, 1],
       }}
       className="h-full perspective-1000"
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
-      onMouseMove={handleMouseMove}
+      onMouseEnter={enableTilt ? handleMouseEnter : undefined}
+      onMouseLeave={enableTilt ? handleMouseLeave : undefined}
+      onMouseMove={enableTilt ? handleMouseMove : undefined}
     >
-      <motion.div
-        style={{
-          rotateX,
-          rotateY,
-          transformStyle: "preserve-3d",
-        }}
-        className="h-full"
-      >
+      <TiltWrapper enableTilt={enableTilt} rotateX={rotateX} rotateY={rotateY}>
         <Card
           data-testid="prompt-card"
           className={cn(
@@ -209,13 +272,10 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
             "transition-all duration-300",
             isHovered ? "shadow-2xl shadow-neutral-200/50 dark:shadow-black/50 border-primary/20" : "shadow-md"
           )}
-          onClick={handleClick}
-          role="button"
-          tabIndex={0}
-          onKeyDown={handleKeyDown}
+          onClick={() => viewLink.current?.click()}
         >
           {/* Dynamic Glow Effect */}
-          {!prefersReducedMotion && (
+          {enableTilt && (
             <motion.div
               className="absolute inset-0 pointer-events-none z-0"
               style={{ background: glowBackground }}
@@ -224,7 +284,7 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
           )}
 
           {/* Shimmer Sweep on Mount */}
-          {!prefersReducedMotion && (
+          {enableTilt && (
             <motion.div
               initial={{ x: "-100%" }}
               animate={{ x: "200%" }}
@@ -274,18 +334,18 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
             </p>
 
             <div className="flex flex-wrap gap-2">
-              {prompt.tags.slice(0, 3).map((tag) => (
+              {visibleTags.map((tag) => (
                 <motion.span
                   key={tag}
-                  whileHover={{ scale: 1.05 }}
+                  whileHover={enableTilt ? { scale: 1.05 } : undefined}
                   className="text-xs font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-500 bg-neutral-100/80 dark:bg-neutral-800/80 px-2 py-1 rounded-md border border-neutral-200/30 dark:border-neutral-700/30"
                 >
                   {tag}
                 </motion.span>
               ))}
-              {prompt.tags.length > 3 && (
+              {hiddenTagCount > 0 && (
                 <span className="text-xs font-bold text-neutral-400 dark:text-neutral-500 px-1 py-1">
-                  +{prompt.tags.length - 3}
+                  +{hiddenTagCount}
                 </span>
               )}
             </div>
@@ -297,7 +357,7 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
               <div className="relative rounded-xl overflow-hidden bg-neutral-50/50 dark:bg-black/20 border border-neutral-200/30 dark:border-neutral-800/30 backdrop-blur-md">
                 <div className="p-4 h-[84px] overflow-hidden">
                   <TerminalStream 
-                    text={prompt.content.length > 200 ? `${prompt.content.slice(0, 200)}...` : prompt.content}
+                    text={previewText}
                     className="font-mono text-xs leading-relaxed text-neutral-500 dark:text-neutral-400 whitespace-pre-wrap"
                   />
                 </div>
@@ -316,6 +376,7 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
                     <RatingDisplay
                       contentType="prompt"
                       contentId={prompt.id}
+                      summary={ratingSummary}
                       variant="compact"
                     />
                   </div>
@@ -369,7 +430,12 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
                     </AnimatePresence>
                   </Button>
 
-                  <div
+                  <Link
+                    ref={viewLink}
+                    href={localizeHref(locale, `/prompts/${encodeURIComponent(prompt.id)}`)}
+                    prefetch={false}
+                    aria-label={`View ${prompt.title}`}
+                    onClick={handleView}
                     className={cn(
                       "inline-flex items-center justify-center h-9 px-4 rounded-full text-xs font-bold transition-all duration-300",
                       "bg-neutral-900 text-white group-hover:bg-black dark:bg-white dark:text-neutral-900 dark:group-hover:bg-neutral-200",
@@ -378,15 +444,48 @@ export function PromptCard({ prompt, index = 0, onCopy, onClick }: PromptCardPro
                   >
                     View
                     <ChevronRight className="w-3.5 h-3.5 ml-1" />
-                  </div>
+                  </Link>
                 </div>
               </div>
             </div>
           </CardFooter>
         </Card>
-      </motion.div>
+      </TiltWrapper>
     </motion.div>
+    {preparationTrigger && (
+      <PromptDetailModal
+        prompt={prompt}
+        open
+        onClose={() => setPreparationTrigger(null)}
+        returnFocusTo={preparationTrigger}
+      />
+    )}
+    </>
   );
-}
+});
+
+PromptCardPure.displayName = "PromptCardPure";
+
+export const PromptCard = memo(function PromptCard(props: PromptCardProps) {
+  const { addItem, isInBasket } = useBasket();
+  const inBasket = isInBasket(props.prompt.id);
+
+  const handleAddToBasket = useCallback(
+    (promptToAdd: Prompt) => {
+      addItem(promptToAdd.id);
+    },
+    [addItem]
+  );
+
+  return (
+    <PromptCardPure
+      {...props}
+      inBasket={inBasket}
+      onAddToBasket={handleAddToBasket}
+    />
+  );
+});
+
+PromptCard.displayName = "PromptCard";
 
 export default PromptCard;

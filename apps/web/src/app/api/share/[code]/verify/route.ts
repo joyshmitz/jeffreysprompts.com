@@ -1,19 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getPrompt } from "@jeffreysprompts/core/prompts";
-import { getBundle } from "@jeffreysprompts/core/prompts/bundles";
-import { getWorkflow } from "@jeffreysprompts/core/prompts/workflows";
+import { resolveShareContent } from "@/lib/share-links/share-content";
 import {
   getShareLinkByCode,
   recordShareLinkView,
   verifyPassword,
+  ShareLinkStoreUnavailableError,
 } from "@/lib/share-links/share-link-store";
-import { createRateLimiter, getTrustedClientIp } from "@/lib/rate-limit";
+import { withShareLinkStore } from "@/lib/share-links/share-link-http";
+import { createRateLimiter, getTrustedClientIp, type RateLimitResult } from "@/lib/rate-limit";
 
 // Rate limiting for password verification to prevent brute-force attacks
 // More restrictive than general reports: 5 attempts per 15 minutes per IP+code combo
 const MAX_ATTEMPTS_PER_WINDOW = 5;
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_RATE_LIMIT_BUCKETS = 10_000;
+// Admit the client before allocating a code-specific bucket or reading storage.
+// Nonexistent codes and cookie resets share the same verification budget.
+const verifyIpRateLimiter = createRateLimiter({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  maxRequests: 20,
+  maxBuckets: MAX_RATE_LIMIT_BUCKETS,
+  name: "share-link-verify-ip",
+});
 const verifyRateLimiter = createRateLimiter({
   windowMs: RATE_LIMIT_WINDOW_MS,
   maxRequests: MAX_ATTEMPTS_PER_WINDOW,
@@ -26,17 +34,13 @@ function getRateLimitKey(ip: string, code: string): string {
   return `${ip}:${code}`;
 }
 
-function resolveContent(contentType: string, contentId: string): unknown | null {
-  if (contentType === "prompt") {
-    return getPrompt(contentId) ?? null;
-  }
-  if (contentType === "bundle") {
-    return getBundle(contentId) ?? null;
-  }
-  if (contentType === "workflow") {
-    return getWorkflow(contentId) ?? null;
-  }
-  return null;
+function rateLimitResponse(result: RateLimitResult): NextResponse | null {
+  if (result.backendUnavailable) throw new ShareLinkStoreUnavailableError();
+  if (result.allowed) return null;
+  return NextResponse.json(
+    { error: "Too many attempts. Please try again later." },
+    { status: 429, headers: { "Retry-After": result.retryAfterSeconds.toString() } }
+  );
 }
 
 function isExpired(expiresAt?: string | null): boolean {
@@ -46,35 +50,32 @@ function isExpired(expiresAt?: string | null): boolean {
   return parsed.getTime() < Date.now();
 }
 
-export async function POST(
+export const POST = withShareLinkStore(async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ code: string }> }
 ) {
+  const clientIp = getTrustedClientIp(request);
+  const ipLimitResponse = rateLimitResponse(await verifyIpRateLimiter.check(clientIp));
+  if (ipLimitResponse) return ipLimitResponse;
+
   const { code: rawCode } = await params;
-  const code = rawCode?.trim();
+  const code = typeof rawCode === "string" ? rawCode.trim() : "";
   if (!code) {
     return NextResponse.json({ error: "Missing share code." }, { status: 400 });
   }
 
   // Apply rate limiting BEFORE processing to prevent enumeration attacks
-  const clientIp = getTrustedClientIp(request);
   const rateLimitKey = getRateLimitKey(clientIp, code);
-  const rateLimitResult = await verifyRateLimiter.check(rateLimitKey);
-
-  if (!rateLimitResult.allowed) {
-    return NextResponse.json(
-      { error: "Too many attempts. Please try again later." },
-      {
-        status: 429,
-        headers: { "Retry-After": rateLimitResult.retryAfterSeconds.toString() },
-      }
-    );
-  }
+  const codeLimitResponse = rateLimitResponse(await verifyRateLimiter.check(rateLimitKey));
+  if (codeLimitResponse) return codeLimitResponse;
 
   let payload: { password?: string | null };
   try {
     payload = await request.json();
   } catch {
+    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
@@ -88,8 +89,11 @@ export async function POST(
   if (!passwordInput) {
     return NextResponse.json({ error: "Password is required." }, { status: 400 });
   }
+  if (passwordInput.length > 64) {
+    return NextResponse.json({ error: "Password must be 64 characters or fewer." }, { status: 400 });
+  }
 
-  const link = getShareLinkByCode(code);
+  const link = await getShareLinkByCode(code);
   if (!link || !link.isActive) {
     return NextResponse.json({ error: "Share link not found." }, { status: 404 });
   }
@@ -102,16 +106,23 @@ export async function POST(
     return NextResponse.json({ error: "Invalid password." }, { status: 401 });
   }
 
-  const content = resolveContent(link.contentType, link.contentId);
+  const content = resolveShareContent(link);
   if (!content) {
     return NextResponse.json({ error: "Shared content not found." }, { status: 404 });
   }
 
-  recordShareLinkView({
-    linkId: link.id,
+  const viewed = await recordShareLinkView({
+    code,
+    expectedPasswordHash: link.passwordHash ?? null,
     ip: getTrustedClientIp(request),
     userAgent: request.headers.get("user-agent"),
   });
+  if (!viewed) {
+    return NextResponse.json(
+      { error: "Share link changed. Please reload and try again." },
+      { status: 409 }
+    );
+  }
 
   return NextResponse.json(
     {
@@ -119,8 +130,8 @@ export async function POST(
         code: link.linkCode,
         contentType: link.contentType,
         contentId: link.contentId,
-        viewCount: link.viewCount,
-        expiresAt: link.expiresAt,
+        viewCount: viewed.viewCount,
+        expiresAt: viewed.expiresAt,
         createdAt: link.createdAt,
       },
       content,
@@ -131,4 +142,4 @@ export async function POST(
       },
     }
   );
-}
+});

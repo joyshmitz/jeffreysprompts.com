@@ -1,7 +1,13 @@
 import type { NextConfig } from "next";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "path";
+import { fileURLToPath } from "url";
 import { withSentryConfig } from "@sentry/nextjs";
 import withBundleAnalyzer from "@next/bundle-analyzer";
 import createNextIntlPlugin from "next-intl/plugin";
+
+const appDir = dirname(fileURLToPath(import.meta.url));
+const workspaceRoot = resolve(appDir, "../..");
 
 // Bundle analyzer setup (run with ANALYZE=true)
 const analyzeBundles = withBundleAnalyzer({
@@ -87,16 +93,29 @@ const securityHeaders = [
   },
 ];
 
+// Pin API responses to the revision published by prebuild, including across cold starts.
+// A clean dev checkout can still serve the typed catalog before generating assets.
+const manifestPath = resolve(appDir, "public/registry.manifest.json");
+const buildManifest = existsSync(manifestPath)
+  ? JSON.parse(readFileSync(manifestPath, "utf8"))
+  : null;
+
 const nextConfig: NextConfig = {
+  env: {
+    JFP_REGISTRY_VERSION: buildManifest?.version ?? process.env.JFP_REGISTRY_VERSION ?? "1.0.0",
+    JFP_REGISTRY_GENERATED_AT: buildManifest?.generatedAt ?? new Date().toISOString(),
+  },
   // Transpile workspace packages
   transpilePackages: ["@jeffreysprompts/core"],
   // Optimize for production
   poweredByHeader: false,
   // Strict mode for better debugging
   reactStrictMode: true,
-  // Turbopack config for monorepo - use relative path from apps/web
+  // Keep Turbopack and tracing rooted at the same absolute monorepo directory.
+  // Next 16 production builds fail on Vercel when these diverge.
+  outputFileTracingRoot: workspaceRoot,
   turbopack: {
-    root: "../..",
+    root: workspaceRoot,
   },
   // Configure webpack to ignore optional dependencies if missing
   webpack: (config) => {

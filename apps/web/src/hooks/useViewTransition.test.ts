@@ -79,26 +79,26 @@ describe("useViewTransition", () => {
     let origStartViewTransition: unknown;
 
     beforeEach(() => {
-      origStartViewTransition = (document as Record<string, unknown>).startViewTransition;
+      origStartViewTransition = (document as unknown as Record<string, unknown>).startViewTransition;
       const mockTransition = {
         finished: Promise.resolve(),
         ready: Promise.resolve(),
         updateCallbackDone: Promise.resolve(),
       };
-      (document as Record<string, unknown>).startViewTransition = vi.fn((cb: () => void) => {
+      (document as unknown as Record<string, unknown>).startViewTransition = vi.fn((cb: () => void) => {
         cb();
         return mockTransition;
       });
       // Ensure reduced motion is off
-      const origMatchMedia = window.matchMedia;
+      
       window.matchMedia = vi.fn().mockReturnValue({ matches: false }) as unknown as typeof window.matchMedia;
     });
 
     afterEach(() => {
       if (origStartViewTransition === undefined) {
-        delete (document as Record<string, unknown>).startViewTransition;
+        delete (document as unknown as Record<string, unknown>).startViewTransition;
       } else {
-        (document as Record<string, unknown>).startViewTransition = origStartViewTransition;
+        (document as unknown as Record<string, unknown>).startViewTransition = origStartViewTransition;
       }
     });
 

@@ -9,7 +9,7 @@ import chalk from "chalk";
 import boxen from "boxen";
 import {
   loadConfig,
-  loadStoredConfig,
+  resetConfig,
   saveConfig,
   getConfigDir,
   createDefaultConfig,
@@ -38,8 +38,10 @@ function getNestedValue(obj: Record<string, unknown>, path: string): unknown {
   let current: unknown = obj;
 
   for (const part of parts) {
+    if (part === "__proto__" || part === "constructor" || part === "prototype") return undefined;
     if (current === null || current === undefined) return undefined;
     if (typeof current !== "object") return undefined;
+    if (!Object.hasOwn(current, part)) return undefined;
     current = (current as Record<string, unknown>)[part];
   }
 
@@ -55,6 +57,9 @@ function setNestedValue(obj: Record<string, unknown>, path: string, value: unkno
 
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i]!;
+    if (part === "__proto__" || part === "constructor" || part === "prototype") {
+      throw new Error(`Invalid configuration key: ${part} is a reserved word`);
+    }
     // Check for null explicitly since typeof null === "object"
     if (!(part in current) || current[part] === null || typeof current[part] !== "object") {
       current[part] = {};
@@ -64,6 +69,9 @@ function setNestedValue(obj: Record<string, unknown>, path: string, value: unkno
 
   const lastPart = parts[parts.length - 1];
   if (lastPart) {
+    if (lastPart === "__proto__" || lastPart === "constructor" || lastPart === "prototype") {
+      throw new Error(`Invalid configuration key: ${lastPart} is a reserved word`);
+    }
     current[lastPart] = value;
   }
 }
@@ -194,7 +202,7 @@ export async function configSetCommand(
   value: string,
   options: ConfigOptions = {}
 ): Promise<void> {
-  const config = loadStoredConfig() as unknown as Record<string, unknown>;
+  const config: Record<string, unknown> = {};
 
   // Validate that the key exists in the default config
   const defaults = createDefaultConfig() as unknown as Record<string, unknown>;
@@ -214,6 +222,8 @@ export async function configSetCommand(
   const expectedType = existingValue === null ? undefined : typeof existingValue;
   const parsedValue = parseValue(value, expectedType);
   setNestedValue(config, key, parsedValue);
+  if (key === "registry.url") setNestedValue(config, "registry.remote", parsedValue);
+  if (key === "registry.remote") setNestedValue(config, "registry.url", parsedValue);
 
   // Validate the updated config before writing it to disk. This prevents
   // persisting values that would make the stored config invalid (and cause
@@ -233,7 +243,14 @@ export async function configSetCommand(
   }
 
   // Save the updated config
-  saveConfig(config as unknown as Partial<JfpConfig>);
+  try {
+    saveConfig(config as Partial<JfpConfig>);
+  } catch {
+    const message = `Could not update ${join(getConfigDir(), "config.json")}. Check the file contents and permissions, or run 'jfp config reset' to restore defaults.`;
+    if (shouldOutputJson(options)) writeJson({ error: true, code: "config_write_failed", message });
+    else console.error(chalk.red(message));
+    process.exit(1);
+  }
 
   if (shouldOutputJson(options)) {
     writeJson({ key, value: parsedValue, success: true });
@@ -246,8 +263,7 @@ export async function configSetCommand(
  * Reset configuration to defaults
  */
 export async function configResetCommand(options: ConfigOptions = {}): Promise<void> {
-  const defaults = createDefaultConfig();
-  saveConfig(defaults);
+  const defaults = resetConfig();
 
   if (shouldOutputJson(options)) {
     writeJson({ reset: true, config: defaults as unknown as Record<string, unknown> });

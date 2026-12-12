@@ -9,6 +9,7 @@
 import { useState, useCallback, useEffect } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
+import { useLocale } from "next-intl";
 import { motion } from "framer-motion";
 import Image from "next/image";
 import {
@@ -19,7 +20,6 @@ import {
   Eye,
   BookmarkPlus,
   Share2,
-  Flag,
   User,
   Calendar,
   Tag,
@@ -30,136 +30,19 @@ import {
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
+import { useRating } from "@/hooks/use-rating";
+import { ReportDialog } from "@/components/reporting/ReportDialog";
+import { CommunityBookmarkButton } from "@/components/swap-meet/CommunityBookmarkButton";
 import { useToast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 import { trackEvent } from "@/lib/analytics";
 import { trackHistoryView } from "@/lib/history/client";
 import { copyToClipboard } from "@/lib/clipboard";
+import { localizeHref } from "@/i18n/config";
 import { CommunityPromptCard } from "@/components/swap-meet/CommunityPromptCard";
+import { ClientDate } from "@/components/ClientDate";
 import type { CommunityPrompt } from "@/lib/swap-meet/types";
-
-// Mock data - will be replaced with API fetch
-const mockPrompts: Record<string, CommunityPrompt> = {
-  "comm-1": {
-    id: "comm-1",
-    title: "Ultimate Code Review Assistant",
-    description: "Comprehensive code review prompt that catches bugs, suggests improvements, and ensures best practices. Perfect for thorough PR reviews.",
-    content: `Review this code thoroughly and provide comprehensive feedback.
-
-## Analysis Framework
-
-1. **Bug Detection**
-   - Check for potential null/undefined errors
-   - Look for off-by-one errors
-   - Identify race conditions
-   - Find memory leaks
-
-2. **Security Review**
-   - SQL injection vulnerabilities
-   - XSS attack vectors
-   - Authentication/authorization issues
-   - Sensitive data exposure
-
-3. **Performance Analysis**
-   - Identify N+1 queries
-   - Check for unnecessary re-renders
-   - Look for memory-intensive operations
-   - Suggest caching opportunities
-
-4. **Code Quality**
-   - Naming conventions
-   - Function complexity
-   - DRY principle violations
-   - SOLID principle adherence
-
-5. **Best Practices**
-   - Error handling patterns
-   - Logging practices
-   - Testing coverage
-   - Documentation quality
-
-For each issue found, provide:
-- Line number/location
-- Severity (critical/warning/suggestion)
-- Clear explanation of the problem
-- Specific code fix recommendation`,
-    category: "automation",
-    tags: ["code-review", "best-practices", "debugging", "security", "performance"],
-    author: {
-      id: "user-1",
-      username: "codewizard",
-      displayName: "Code Wizard",
-      avatarUrl: null,
-      reputation: 1250,
-    },
-    stats: {
-      views: 3420,
-      copies: 892,
-      saves: 234,
-      rating: 4.8,
-      ratingCount: 156,
-    },
-    featured: true,
-    createdAt: "2026-01-10T12:00:00Z",
-    updatedAt: "2026-01-11T08:30:00Z",
-  },
-  "comm-2": {
-    id: "comm-2",
-    title: "Creative Story Generator",
-    description: "Generate engaging short stories with compelling characters and plot twists.",
-    content: "Write a creative short story with the following elements: [GENRE], [SETTING], [MAIN CHARACTER]. Include: an engaging hook, rising tension, a surprising twist, and a satisfying conclusion. Use vivid imagery and dialogue.",
-    category: "ideation",
-    tags: ["creative-writing", "storytelling", "fiction"],
-    author: {
-      id: "user-2",
-      username: "storysmith",
-      displayName: "Story Smith",
-      avatarUrl: null,
-      reputation: 890,
-    },
-    stats: {
-      views: 2150,
-      copies: 567,
-      saves: 189,
-      rating: 4.6,
-      ratingCount: 98,
-    },
-    featured: false,
-    createdAt: "2026-01-09T15:30:00Z",
-    updatedAt: "2026-01-09T15:30:00Z",
-  },
-  "comm-3": {
-    id: "comm-3",
-    title: "API Documentation Writer",
-    description: "Generate comprehensive API documentation from code or specifications.",
-    content: "Create detailed API documentation for the following endpoint/function. Include: endpoint URL, HTTP method, request parameters (with types and validation), response format, error codes, authentication requirements, rate limits, and 2-3 example requests with responses.",
-    category: "documentation",
-    tags: ["api", "docs", "technical-writing"],
-    author: {
-      id: "user-3",
-      username: "docmaster",
-      displayName: "Doc Master",
-      avatarUrl: null,
-      reputation: 1567,
-    },
-    stats: {
-      views: 4890,
-      copies: 1234,
-      saves: 456,
-      rating: 4.9,
-      ratingCount: 234,
-    },
-    featured: true,
-    createdAt: "2026-01-08T09:00:00Z",
-    updatedAt: "2026-01-10T14:20:00Z",
-  },
-};
-
-// Related prompts (mock)
-const relatedPrompts: CommunityPrompt[] = [
-  mockPrompts["comm-2"]!,
-  mockPrompts["comm-3"]!,
-];
+import { getCommunityPrompt, getRelatedCommunityPrompts } from "@/lib/swap-meet/data";
 
 function formatNumber(num: number): string {
   if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
@@ -177,17 +60,27 @@ function formatDate(dateString: string): string {
 
 export default function CommunityPromptDetailPage() {
   const params = useParams();
+  return <CommunityPromptDetail key={String(params.id)} promptId={String(params.id)} />;
+}
+
+function CommunityPromptDetail({ promptId }: { promptId: string }) {
   const router = useRouter();
+  const locale = useLocale();
   const { success, error: toastError } = useToast();
   const [copied, setCopied] = useState(false);
-  const [userRating, setUserRating] = useState<"up" | "down" | null>(null);
-
-  const promptId = params.id as string;
-  const prompt = mockPrompts[promptId];
+  const prompt = getCommunityPrompt(promptId);
+  const { userRating, rate, remove, loading: ratingPending, error: ratingError } = useRating({
+    contentType: "community-prompt", contentId: promptId, enabled: !!prompt,
+  });
+  const relatedPrompts: CommunityPrompt[] = getRelatedCommunityPrompts(promptId);
 
   useEffect(() => {
     if (!prompt) return;
-    trackHistoryView({ resourceType: "prompt", resourceId: prompt.id, source: "swap_meet" });
+    trackHistoryView({
+      resourceType: "community-prompt",
+      resourceId: prompt.id,
+      source: "swap_meet",
+    });
   }, [prompt]);
 
   const handleCopy = useCallback(async () => {
@@ -204,14 +97,22 @@ export default function CommunityPromptDetailPage() {
     }
   }, [prompt, success, toastError]);
 
-  const handleRate = useCallback((rating: "up" | "down") => {
-    setUserRating((prev) => (prev === rating ? null : rating));
-    success(
-      rating === "up" ? "Thanks for the feedback!" : "Thanks for the feedback",
-      "Your rating helps improve recommendations",
-      { duration: 3000 }
-    );
-  }, [success]);
+  const handleShare = useCallback(async () => {
+    const shareUrl = typeof window === "undefined" ? "" : window.location.href;
+    if (!shareUrl) {
+      toastError("Unable to share", "This page URL is not available yet.");
+      return;
+    }
+
+    const result = await copyToClipboard(shareUrl);
+    if (result.success) {
+      success("Link copied", "Share link copied to clipboard", { duration: 3000 });
+      trackEvent("share_copy", { id: promptId, source: "swap-meet-detail" });
+      return;
+    }
+
+    toastError("Unable to share", "Please try again.");
+  }, [promptId, success, toastError]);
 
   if (!prompt) {
     return (
@@ -223,7 +124,7 @@ export default function CommunityPromptDetailPage() {
           <p className="mt-2 text-neutral-600 dark:text-neutral-400">
             The prompt you&apos;re looking for doesn&apos;t exist or has been removed.
           </p>
-          <Button className="mt-6" onClick={() => router.push("/swap-meet")}>
+          <Button className="mt-6" onClick={() => router.push(localizeHref(locale, "/swap-meet"))}>
             <ArrowLeft className="mr-2 h-4 w-4" />
             Back to Swap Meet
           </Button>
@@ -238,7 +139,7 @@ export default function CommunityPromptDetailPage() {
       <div className="border-b border-neutral-200 bg-white/80 backdrop-blur-lg dark:border-neutral-800 dark:bg-neutral-900/80">
         <div className="mx-auto max-w-4xl px-4 py-4 sm:px-6 lg:px-8">
           <Link
-            href="/swap-meet"
+            href={localizeHref(locale, "/swap-meet")}
             className="inline-flex items-center gap-2 text-sm text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -274,7 +175,8 @@ export default function CommunityPromptDetailPage() {
 
             {/* Author & Meta */}
             <div className="mt-6 flex flex-wrap items-center gap-6 text-sm text-neutral-600 dark:text-neutral-400">
-              <div className="flex items-center gap-2">
+              <Link href={localizeHref(locale, "/user/" + prompt.author.username)}
+                className="flex items-center gap-2 rounded-sm hover:underline">
                 <div className="flex h-10 w-10 items-center justify-center rounded-full bg-neutral-100 dark:bg-neutral-800">
                   {prompt.author.avatarUrl ? (
                     <Image
@@ -296,11 +198,11 @@ export default function CommunityPromptDetailPage() {
                     @{prompt.author.username} · {prompt.author.reputation} rep
                   </p>
                 </div>
-              </div>
+              </Link>
               <div className="h-8 w-px bg-neutral-200 dark:bg-neutral-700" />
               <div className="flex items-center gap-1">
                 <Calendar className="h-4 w-4" />
-                {formatDate(prompt.createdAt)}
+                <ClientDate date={prompt.createdAt} format="date" fallback={formatDate(prompt.createdAt)} />
               </div>
               <div className="flex items-center gap-1">
                 <Star className="h-4 w-4 text-amber-500" fill="currentColor" />
@@ -403,15 +305,14 @@ export default function CommunityPromptDetailPage() {
                 </>
               )}
             </Button>
-            <Button variant="outline" size="lg">
-              <BookmarkPlus className="mr-2 h-5 w-5" />
-              Save to Library
+            <CommunityBookmarkButton id={prompt.id} />
+            <Button variant="outline" size="lg" asChild>
+              <Link href={localizeHref(locale, `/contribute?fork=${encodeURIComponent(prompt.id)}`)}>
+                <GitFork className="mr-2 h-5 w-5" />
+                Fork &amp; Edit
+              </Link>
             </Button>
-            <Button variant="outline" size="lg">
-              <GitFork className="mr-2 h-5 w-5" />
-              Fork & Edit
-            </Button>
-            <Button variant="outline" size="lg">
+            <Button variant="outline" size="lg" onClick={handleShare}>
               <Share2 className="mr-2 h-5 w-5" />
               Share
             </Button>
@@ -427,7 +328,9 @@ export default function CommunityPromptDetailPage() {
                 <Button
                   variant={userRating === "up" ? "default" : "outline"}
                   size="lg"
-                  onClick={() => handleRate("up")}
+                  disabled={ratingPending}
+                  aria-pressed={userRating === "up"}
+                  onClick={() => void (userRating === "up" ? remove() : rate("up"))}
                   className={cn(
                     userRating === "up" && "bg-emerald-600 hover:bg-emerald-700"
                   )}
@@ -438,7 +341,9 @@ export default function CommunityPromptDetailPage() {
                 <Button
                   variant={userRating === "down" ? "default" : "outline"}
                   size="lg"
-                  onClick={() => handleRate("down")}
+                  disabled={ratingPending}
+                  aria-pressed={userRating === "down"}
+                  onClick={() => void (userRating === "down" ? remove() : rate("down"))}
                   className={cn(
                     userRating === "down" && "bg-red-600 hover:bg-red-700"
                   )}
@@ -447,12 +352,11 @@ export default function CommunityPromptDetailPage() {
                   Not helpful
                 </Button>
                 <div className="ml-auto">
-                  <Button variant="ghost" size="sm" className="text-neutral-500">
-                    <Flag className="mr-2 h-4 w-4" />
-                    Report
-                  </Button>
+                  <ReportDialog contentType="community-prompt" contentId={prompt.id}
+                    contentTitle={prompt.title} triggerSize="sm" showLabel />
                 </div>
               </div>
+              {ratingError && <p role="alert" className="mt-3 text-sm text-red-600">{ratingError}</p>}
             </CardContent>
           </Card>
 
@@ -468,7 +372,7 @@ export default function CommunityPromptDetailPage() {
                     key={relatedPrompt.id}
                     prompt={relatedPrompt}
                     index={index}
-                    onClick={(p) => router.push(`/swap-meet/${p.id}`)}
+                    onClick={(p) => router.push(localizeHref(locale, `/swap-meet/${p.id}`))}
                   />
                 ))}
               </div>

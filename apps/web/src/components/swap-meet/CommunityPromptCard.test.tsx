@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, act } from "@testing-library/react";
+import { render, screen, act , fireEvent} from "@testing-library/react";
 import { CommunityPromptCard } from "./CommunityPromptCard";
 
 vi.mock("framer-motion", () => ({
@@ -8,7 +8,8 @@ vi.mock("framer-motion", () => ({
       children,
       ...props
     }: React.PropsWithChildren<Record<string, unknown>>) => {
-      const { initial, animate, transition, whileHover, whileTap, ...rest } = props;
+       
+      const { ...rest } = props;
       return <div {...rest}>{children}</div>;
     },
   },
@@ -31,10 +32,13 @@ vi.mock("@/lib/analytics", () => ({
   trackEvent: vi.fn(),
 }));
 
+const mockSuccess = vi.fn();
+const mockError = vi.fn();
+
 vi.mock("@/components/ui/toast", () => ({
   useToast: () => ({
-    success: vi.fn(),
-    error: vi.fn(),
+    success: mockSuccess,
+    error: mockError,
   }),
 }));
 
@@ -64,6 +68,8 @@ const mockPrompt = {
 
 describe("CommunityPromptCard", () => {
   beforeEach(() => {
+    localStorage.clear();
+    vi.clearAllMocks();
     vi.mocked(copyToClipboard).mockResolvedValue({ success: true });
     Object.defineProperty(navigator, "vibrate", {
       value: vi.fn(),
@@ -132,6 +138,34 @@ describe("CommunityPromptCard", () => {
     expect(copyToClipboard).toHaveBeenCalledWith(
       "You are an expert developer..."
     );
+  });
+
+  it("saves across remounts and keeps duplicate cards in sync", () => {
+    const onClick = vi.fn();
+    const card = <CommunityPromptCard prompt={mockPrompt as never} onClick={onClick} />;
+    const first = render(card);
+    fireEvent.click(screen.getByRole("button", { name: "Save on this device" }));
+    expect(onClick).not.toHaveBeenCalled();
+    first.unmount();
+    render(<>{card}{card}</>);
+    const buttons = screen.getAllByRole("button", { name: "Remove from saved prompts" });
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons[0]);
+    expect(screen.getAllByRole("button", { name: "Save on this device" })).toHaveLength(2);
+  });
+
+  it("reports storage failure and keeps the prompt unsaved", () => {
+    const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Storage full", "QuotaExceededError");
+    });
+    try {
+      render(<CommunityPromptCard prompt={mockPrompt as never} />);
+      fireEvent.click(screen.getByRole("button", { name: "Save on this device" }));
+      expect(mockError).toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Save on this device" })).toHaveAttribute("aria-pressed", "false");
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("renders content preview", () => {

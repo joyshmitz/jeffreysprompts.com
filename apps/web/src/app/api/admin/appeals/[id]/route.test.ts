@@ -10,7 +10,7 @@ const TOKEN = "test-admin-token";
 function authedRequest(url: string, init?: RequestInit): NextRequest {
   const headers = new Headers(init?.headers);
   headers.set("authorization", `Bearer ${TOKEN}`);
-  return new NextRequest(url, { ...init, headers });
+  return new NextRequest(url, { ...init, headers, signal: (init as unknown as Record<string, unknown>)?.signal || undefined } as unknown as Record<string, unknown>);
 }
 
 function makeContext(id: string) {
@@ -19,8 +19,9 @@ function makeContext(id: string) {
 
 function clearStores() {
   const g = globalThis as unknown as Record<string, unknown>;
-  delete g["__jfp_appeal_store__"];
-  delete g["__jfp_action_store__"];
+  delete g["__jfp_moderation_appeal_store__"];
+  delete g["__jfp_moderation_appeal_repository__"];
+  delete g["__jfp_moderation_action_store__"];
 }
 
 describe("/api/admin/appeals/[id]", () => {
@@ -53,7 +54,7 @@ describe("/api/admin/appeals/[id]", () => {
     it("returns 404 for non-existent appeal", async () => {
       const res = await GET(
         authedRequest("http://localhost/api/admin/appeals/nonexistent"),
-        makeContext("nonexistent")
+        makeContext("11111111-1111-4111-8111-111111111111")
       );
       expect(res.status).toBe(404);
     });
@@ -79,7 +80,7 @@ describe("/api/admin/appeals/[id]", () => {
           body: JSON.stringify({ status: "under_review" }),
           headers: { "content-type": "application/json" },
         }),
-        makeContext("nonexistent")
+        makeContext("11111111-1111-4111-8111-111111111111")
       );
       expect(res.status).toBe(404);
     });

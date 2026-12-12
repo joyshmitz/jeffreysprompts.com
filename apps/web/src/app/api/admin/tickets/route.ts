@@ -1,148 +1,108 @@
-import { NextResponse } from "next/server";
-import type { NextRequest } from "next/server";
+import { NextResponse, type NextRequest } from "next/server";
 import { checkAdminPermission } from "@/lib/admin/permissions";
 import {
-  SUPPORT_STATUSES,
-  SUPPORT_CATEGORIES,
-  SUPPORT_PRIORITIES,
-  isSupportStatus,
-  isSupportCategory,
-  isSupportPriority,
+  SUPPORT_STATUSES, SUPPORT_CATEGORIES, SUPPORT_PRIORITIES,
+  isSupportStatus, isSupportCategory, isSupportPriority,
 } from "@/lib/support/tickets";
 import {
-  addSupportTicketNote,
-  addSupportTicketReply,
-  getSupportTicket,
-  listSupportTickets,
-  updateSupportTicketStatus,
-} from "@/lib/support/ticket-store";
+  adminSupportTicket, createSupportTicketRepository,
+} from "@/lib/support/ticket-repository";
+import { withSupportStore } from "@/lib/support/ticket-http";
 
-const ADMIN_HEADERS = { "Cache-Control": "no-store" };
+const MAX_MESSAGE_LENGTH = 2000;
+function adminJson(body: unknown, init?: ResponseInit) {
+  return NextResponse.json(body, init);
+}
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
-export async function GET(request: NextRequest) {
+export const GET = withSupportStore(async (request: NextRequest) => {
   const auth = checkAdminPermission(request, "support.view");
   if (!auth.ok) {
     const status = auth.reason === "unauthorized" ? 401 : 403;
-    return NextResponse.json({ error: auth.reason ?? "forbidden" }, { status });
+    return adminJson({ error: auth.reason ?? "forbidden" }, { status });
+  }
+  const canManage = checkAdminPermission(request, "support.manage").ok;
+  const searchParams = request.nextUrl.searchParams;
+  const repository = createSupportTicketRepository();
+  if (searchParams.has("ticketNumber")) {
+    const number = searchParams.get("ticketNumber")?.trim().toUpperCase() ?? "";
+    if (!number || number.length > 80) return adminJson({ error: "Invalid ticket number." }, { status: 400 });
+    const ticket = await repository.get(number);
+    if (!ticket) return adminJson({ error: "Ticket not found." }, { status: 404 });
+    return adminJson({ ticket: adminSupportTicket(ticket), canManage });
   }
 
-  const searchParams = request.nextUrl.searchParams;
   const status = searchParams.get("status") ?? "all";
   const category = searchParams.get("category") ?? "all";
   const priority = searchParams.get("priority") ?? "all";
   const search = searchParams.get("search") ?? "";
-  const parsedPage = parseInt(searchParams.get("page") ?? "1", 10);
-  const page = Number.isFinite(parsedPage) ? Math.max(1, parsedPage) : 1;
-  const parsedLimit = parseInt(searchParams.get("limit") ?? "20", 10);
-  const limit = Number.isFinite(parsedLimit) ? Math.min(50, Math.max(1, parsedLimit)) : 20;
-
-  const normalizedStatus = status === "all" || isSupportStatus(status) ? status : "all";
-  const normalizedCategory = category === "all" || isSupportCategory(category) ? category : "all";
-  const normalizedPriority = priority === "all" || isSupportPriority(priority) ? priority : "all";
-
-  const allTickets = listSupportTickets({
-    status: normalizedStatus,
-    category: normalizedCategory,
-    priority: normalizedPriority,
+  if (search.length > 200) return adminJson({ error: "Search must be 200 characters or fewer." }, { status: 400 });
+  const result = await repository.list({
+    status: isSupportStatus(status) ? status : "all",
+    category: isSupportCategory(category) ? category : "all",
+    priority: isSupportPriority(priority) ? priority : "all",
     search,
-    limit: 500,
+    page: Number(searchParams.get("page") ?? "1"),
+    limit: Number(searchParams.get("limit") ?? "20"),
   });
-
-  const start = (page - 1) * limit;
-  const pageTickets = allTickets.slice(start, start + limit);
-
-  const stats = SUPPORT_STATUSES.reduce<Record<string, number>>((acc, item) => {
-    acc[item.value] = 0;
-    return acc;
-  }, {});
-
-  allTickets.forEach((ticket) => {
-    stats[ticket.status] = (stats[ticket.status] ?? 0) + 1;
+  return adminJson({
+    ...result, canManage,
+    filters: { statuses: SUPPORT_STATUSES, categories: SUPPORT_CATEGORIES, priorities: SUPPORT_PRIORITIES },
   });
+});
 
-  return NextResponse.json({
-    tickets: pageTickets,
-    pagination: {
-      page,
-      limit,
-      total: allTickets.length,
-      totalPages: Math.ceil(allTickets.length / limit),
-    },
-    filters: {
-      statuses: SUPPORT_STATUSES,
-      categories: SUPPORT_CATEGORIES,
-      priorities: SUPPORT_PRIORITIES,
-    },
-    stats,
-  }, { headers: ADMIN_HEADERS });
-}
-
-export async function PUT(request: NextRequest) {
+export const PUT = withSupportStore(async (request: NextRequest) => {
   const auth = checkAdminPermission(request, "support.manage");
   if (!auth.ok) {
     const status = auth.reason === "unauthorized" ? 401 : 403;
-    return NextResponse.json({ error: auth.reason ?? "forbidden" }, { status });
+    return adminJson({ error: auth.reason ?? "forbidden" }, { status });
   }
 
-  let payload: {
-    ticketNumber?: string;
-    status?: string;
-    reply?: string;
-    note?: string;
-  };
-
+  let payload: Record<string, unknown>;
   try {
-    payload = await request.json();
+    const parsed: unknown = await request.json();
+    if (!isJsonObject(parsed)) return adminJson({ error: "Invalid JSON body." }, { status: 400 });
+    payload = parsed;
   } catch {
-    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
+    return adminJson({ error: "Invalid JSON body." }, { status: 400 });
   }
+  const ticketNumber = typeof payload.ticketNumber === "string" ? payload.ticketNumber.trim().toUpperCase() : "";
+  if (!ticketNumber || ticketNumber.length > 80) return adminJson({ error: "ticketNumber is required." }, { status: 400 });
 
-  const ticketNumber = payload.ticketNumber?.trim().toUpperCase() ?? "";
-  if (!ticketNumber) {
-    return NextResponse.json({ error: "ticketNumber is required." }, { status: 400 });
+  // Validate the entire edit before touching storage. A malformed note must
+  // never leave a status change or a reply committed by itself.
+  if (payload.status !== undefined && (typeof payload.status !== "string" || !isSupportStatus(payload.status))) {
+    return adminJson({ error: "Invalid status." }, { status: 400 });
   }
-
-  const ticket = getSupportTicket(ticketNumber);
-  if (!ticket) {
-    return NextResponse.json({ error: "Ticket not found." }, { status: 404 });
-  }
-
-  let updatedTicket = ticket;
-
-  if (payload.status) {
-    if (!isSupportStatus(payload.status)) {
-      return NextResponse.json({ error: "Invalid status." }, { status: 400 });
-    }
-    const statusUpdate = updateSupportTicketStatus(ticketNumber, payload.status);
-    if (statusUpdate) {
-      updatedTicket = statusUpdate;
+  for (const field of ["reply", "note"] as const) {
+    if (payload[field] !== undefined &&
+        (typeof payload[field] !== "string" || !payload[field].trim() || payload[field].trim().length > MAX_MESSAGE_LENGTH)) {
+      return adminJson({ error: field + " must contain between 1 and " + MAX_MESSAGE_LENGTH + " characters." }, { status: 400 });
     }
   }
-
-  if (payload.reply?.trim()) {
-    const replyUpdate = addSupportTicketReply({
-      ticketNumber,
-      author: "support",
-      body: payload.reply.trim(),
-    });
-    if (replyUpdate) {
-      updatedTicket = replyUpdate;
-    }
+  const reply = typeof payload.reply === "string" ? payload.reply.trim() : undefined;
+  const note = typeof payload.note === "string" ? payload.note.trim() : undefined;
+  const status = typeof payload.status === "string" && isSupportStatus(payload.status) ? payload.status : undefined;
+  if (status === undefined && !reply && !note) {
+    return adminJson({ error: "Choose a status, add a reply, or add an internal note." }, { status: 400 });
+  }
+  const expectedUpdatedAt = typeof payload.expectedUpdatedAt === "string" ? payload.expectedUpdatedAt : "";
+  const expectedTime = Date.parse(expectedUpdatedAt);
+  if (!Number.isFinite(expectedTime) || new Date(expectedTime).toISOString() !== expectedUpdatedAt) {
+    return adminJson({ error: "Reload the ticket and include its expectedUpdatedAt value." }, { status: 400 });
   }
 
-  if (payload.note?.trim()) {
-    const noteUpdate = addSupportTicketNote({
-      ticketNumber,
-      author: "support",
-      body: payload.note.trim(),
-    });
-    if (noteUpdate) {
-      updatedTicket = noteUpdate;
-    }
+  const result = await createSupportTicketRepository().mutate({
+    ticketNumber, actor: "support", expectedUpdatedAt, status, reply, note,
+  });
+  if (result.outcome === "not_found") return adminJson({ error: "Ticket not found." }, { status: 404 });
+  if (result.outcome === "conflict") {
+    return adminJson({ error: "Ticket changed. Reload before saving.", code: "conflict" }, { status: 409 });
   }
-
-  return NextResponse.json({
-    success: true,
-    ticket: updatedTicket,
-  }, { headers: ADMIN_HEADERS });
-}
+  if (result.outcome !== "updated") {
+    return adminJson({ error: "This ticket has reached its conversation limit. Start a new ticket.", code: result.outcome }, { status: 409 });
+  }
+  return adminJson({ success: true, ticket: adminSupportTicket(result.ticket) });
+});

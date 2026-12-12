@@ -1,3 +1,4 @@
+/** Client-safe report models and priority calculations. Shared persistence lives in report-repository.ts. */
 export type ReportStatus = "pending" | "reviewed" | "actioned" | "dismissed";
 export type ReportAction = "dismiss" | "warn" | "remove" | "ban";
 export type ReportPriorityLevel = "critical" | "high" | "medium" | "low";
@@ -14,6 +15,8 @@ export const REPORT_REASONS = [
 
 export const REPORT_CONTENT_TYPES = [
   "prompt",
+  "community-prompt",
+  "profile",
   "bundle",
   "workflow",
   "collection",
@@ -46,6 +49,8 @@ export interface ReportReporter {
 
 export interface ContentReport {
   id: string;
+  /** Changes after each recorded decision; required when reviewing a report. */
+  version: string;
   contentType: ReportContentType;
   contentId: string;
   contentTitle?: string | null;
@@ -85,7 +90,7 @@ export interface ReportPriority {
 
 export type ContentReportWithPriority = ContentReport & { priority: ReportPriority };
 
-interface ReportStore {
+export interface ReportStore {
   reports: Map<string, ContentReport>;
   order: string[];
 }
@@ -111,16 +116,21 @@ const AUTHOR_TIER_PENALTY: Record<ReportAuthorTier, number> = {
   trusted: -6,
 };
 
+export function createReportStore(reports: ContentReport[] = []): ReportStore {
+  const copies = structuredClone(reports);
+  return {
+    reports: new Map(copies.map(report => [report.id, report])),
+    order: copies.map(report => report.id),
+  };
+}
+
 function getStore(): ReportStore {
   const globalStore = globalThis as typeof globalThis & {
     [STORE_KEY]?: ReportStore;
   };
 
   if (!globalStore[STORE_KEY]) {
-    globalStore[STORE_KEY] = {
-      reports: new Map(),
-      order: [],
-    };
+    globalStore[STORE_KEY] = createReportStore();
   }
 
   return globalStore[STORE_KEY];
@@ -128,6 +138,15 @@ function getStore(): ReportStore {
 
 function touchReport(store: ReportStore, reportId: string) {
   store.order = [reportId, ...store.order.filter((id) => id !== reportId)];
+}
+
+/** Commit local-development transactions only after all validation succeeds. */
+export function transactReportStore<T>(operation: (store: ReportStore) => T): T {
+  const current = getStore();
+  const draft = createReportStore(current.order.map(id => current.reports.get(id)!));
+  const result = operation(draft);
+  (globalThis as typeof globalThis & { [STORE_KEY]?: ReportStore })[STORE_KEY] = draft;
+  return result;
 }
 
 function getReportAgeHours(createdAt: string): number {
@@ -236,12 +255,13 @@ export function createContentReport(input: {
   details?: string | null;
   reporter?: Partial<ReportReporter>;
   authorTier?: ReportAuthorTier | null;
-}): ContentReport {
-  const store = getStore();
+}, store = getStore()): ContentReport {
+
   const now = new Date().toISOString();
 
   const report: ContentReport = {
     id: crypto.randomUUID(),
+    version: crypto.randomUUID(),
     contentType: input.contentType,
     contentId: input.contentId,
     contentTitle: input.contentTitle ?? null,
@@ -267,12 +287,11 @@ export function createContentReport(input: {
   return report;
 }
 
-export function getContentReport(reportId: string): ContentReport | null {
-  const store = getStore();
+export function getContentReport(reportId: string, store = getStore()): ContentReport | null {
   return store.reports.get(reportId) ?? null;
 }
 
-export function listContentReports(filters?: {
+export interface ReportQuery {
   status?: ReportStatus | "all";
   contentType?: ReportContentType | "all";
   reason?: ReportReason | "all";
@@ -280,8 +299,9 @@ export function listContentReports(filters?: {
   sort?: "priority" | "recent";
   limit?: number;
   page?: number;
-}): ContentReportWithPriority[] {
-  const store = getStore();
+}
+
+export function listContentReports(filters?: ReportQuery, store = getStore()): ContentReportWithPriority[] {
   const limit = filters?.limit ?? 50;
   const page = Math.max(1, filters?.page ?? 1);
   const sort = filters?.sort ?? "priority";
@@ -325,8 +345,7 @@ export function listContentReports(filters?: {
   return reports.slice(start, start + limit);
 }
 
-export function getReportStats(): Record<ReportStatus, number> {
-  const store = getStore();
+export function getReportStats(store = getStore()): Record<ReportStatus, number> {
   const stats: Record<ReportStatus, number> = {
     pending: 0,
     reviewed: 0,
@@ -346,12 +365,12 @@ export function updateContentReport(input: {
   action: ReportAction;
   reviewerId?: string | null;
   notes?: string | null;
-}): ContentReport | null {
-  const store = getStore();
+}, store = getStore()): ContentReport | null {
   const report = store.reports.get(input.reportId);
   if (!report) return null;
 
   const now = new Date().toISOString();
+  report.version = crypto.randomUUID();
   report.action = input.action;
   report.reviewNotes = input.notes ?? null;
   report.reviewedAt = now;
@@ -363,13 +382,12 @@ export function updateContentReport(input: {
   return report;
 }
 
-export function hasRecentReport(input: {
+export function findRecentReport(input: {
   contentType: ReportContentType;
   contentId: string;
   reporterId: string;
   windowMs: number;
-}): boolean {
-  const store = getStore();
+}, store = getStore()): ContentReport | null {
   const now = Date.now();
   for (const report of store.reports.values()) {
     if (
@@ -379,9 +397,18 @@ export function hasRecentReport(input: {
     ) {
       const createdAt = new Date(report.createdAt).getTime();
       if (!Number.isNaN(createdAt) && now - createdAt < input.windowMs) {
-        return true;
+        return report;
       }
     }
   }
-  return false;
+  return null;
+}
+
+export function hasRecentReport(input: {
+  contentType: ReportContentType;
+  contentId: string;
+  reporterId: string;
+  windowMs: number;
+}, store = getStore()): boolean {
+  return findRecentReport(input, store) !== null;
 }

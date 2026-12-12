@@ -1,122 +1,160 @@
-//! Registry types
-//!
-//! From EXISTING_JFP_STRUCTURE.md section 6 (Registry Loader)
+//! Wire types shared by the embedded catalog, HTTP refresh, and SQLite.
 
 use serde::{Deserialize, Serialize};
 
 use super::Prompt;
 
-/// Registry metadata for cache management
-///
-/// From spec section 6:
-/// - version, etag, fetchedAt, promptCount
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegistryMeta {
-    pub version: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogBundle {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+    #[serde(rename = "promptIds")]
+    pub prompt_ids: Vec<String>,
     #[serde(default)]
-    pub etag: Option<String>,
-    #[serde(rename = "fetchedAt")]
-    pub fetched_at: String,
-    #[serde(rename = "promptCount")]
-    pub prompt_count: usize,
+    pub workflow: Option<String>,
+    #[serde(rename = "whenToUse", default)]
+    pub when_to_use: Vec<String>,
 }
 
-impl RegistryMeta {
-    pub fn new(prompt_count: usize) -> Self {
-        Self {
-            version: "1.0.0".to_string(),
-            etag: None,
-            fetched_at: chrono::Utc::now().to_rfc3339(),
-            prompt_count,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowStep {
+    pub id: String,
+    pub prompt_id: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workflow {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub when_to_use: Vec<String>,
+    pub steps: Vec<WorkflowStep>,
+}
+
+/// Browser workflow imports check encoded file bytes separately from string lengths.
+pub const MAX_WORKFLOW_FILE_BYTES: usize = 256 * 1024;
+
+impl Workflow {
+    /// Match the workflow builder's definition schema, including JS UTF-16 lengths.
+    pub fn validate_file(&mut self) -> anyhow::Result<()> {
+        fn length(value: &str, min: usize, max: usize) -> bool {
+            (min..=max).contains(&value.encode_utf16().take(max + 1).count())
         }
+        anyhow::ensure!(
+            self.id.len() <= 100 && self.id.split('-').all(|part| !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())),
+            "Workflow ID must be a lowercase slug of at most 100 characters"
+        );
+        // ECMAScript trim includes the byte order mark and excludes NEL.
+        let title = self.title.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()));
+        anyhow::ensure!(length(title, 1, 200), "Workflow title must contain 1 to 200 characters");
+        anyhow::ensure!(length(&self.description, 0, 2000), "Workflow description exceeds 2000 characters");
+        anyhow::ensure!((1..=200).contains(&self.steps.len()), "Workflow must contain 1 to 200 steps");
+        let mut ids = std::collections::HashSet::new();
+        for step in &self.steps {
+            anyhow::ensure!(length(&step.id, 1, 100), "Step ID must contain 1 to 100 characters");
+            anyhow::ensure!(ids.insert(&step.id), "Workflow step IDs must be unique");
+            anyhow::ensure!(length(&step.prompt_id, 1, 200), "Prompt ID must contain 1 to 200 characters");
+            anyhow::ensure!(length(&step.note, 0, 4000), "Workflow step note exceeds 4000 characters");
+        }
+        anyhow::ensure!(
+            self.when_to_use.len() <= 20 && self.when_to_use.iter().all(|use_case| length(use_case, 0, 1000)),
+            "Workflow supports at most 20 use cases of up to 1000 characters"
+        );
+        if title.len() != self.title.len() {
+            self.title = title.to_owned();
+        }
+        Ok(())
     }
 }
 
-/// Full registry containing prompts and metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Registry {
+#[derive(Deserialize)]
+pub struct RegistryPayload {
+    #[serde(default)]
+    meta: serde_json::Map<String, serde_json::Value>,
     pub prompts: Vec<Prompt>,
-    #[serde(flatten)]
-    pub meta: RegistryMeta,
+    #[serde(default)]
+    pub bundles: Vec<CatalogBundle>,
+    #[serde(default)]
+    pub workflows: Vec<Workflow>,
 }
 
-#[allow(dead_code)]
-impl Registry {
-    pub fn new(prompts: Vec<Prompt>) -> Self {
-        let count = prompts.len();
-        Self {
-            prompts,
-            meta: RegistryMeta::new(count),
-        }
-    }
-
-    /// Find a prompt by ID
-    pub fn get(&self, id: &str) -> Option<&Prompt> {
-        self.prompts.iter().find(|p| p.id == id)
-    }
-
-    /// Get all categories with counts
-    pub fn categories(&self) -> Vec<(String, usize)> {
-        use std::collections::HashMap;
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for prompt in &self.prompts {
-            if let Some(cat) = &prompt.category {
-                *counts.entry(cat.clone()).or_default() += 1;
+impl RegistryPayload {
+    /// Check the publisher's declared counts before replacing the installed catalog.
+    pub fn into_snapshot(self, etag: Option<String>) -> anyhow::Result<RegistryResponse> {
+        for (field, actual) in [
+            ("promptCount", self.prompts.len()),
+            ("totalPromptCount", self.prompts.len()),
+            ("bundleCount", self.bundles.len()),
+            ("workflowCount", self.workflows.len()),
+        ] {
+            if let Some(declared) = self.meta.get(field) {
+                anyhow::ensure!(
+                    declared.as_u64() == Some(actual as u64),
+                    "Registry metadata {field} declares {declared}, but the response contains {actual}"
+                );
             }
         }
-        let mut result: Vec<_> = counts.into_iter().collect();
-        result.sort_by(|a, b| a.0.cmp(&b.0));
-        result
+        Ok(RegistryResponse::Snapshot {
+            prompts: self.prompts,
+            bundles: self.bundles,
+            workflows: self.workflows,
+            etag,
+        })
     }
+}
 
-    /// Get all tags with counts
-    pub fn tags(&self) -> Vec<(String, usize)> {
-        use std::collections::HashMap;
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for prompt in &self.prompts {
-            for tag in &prompt.tags {
-                *counts.entry(tag.clone()).or_default() += 1;
-            }
+pub enum RegistryResponse {
+    Snapshot {
+        prompts: Vec<Prompt>,
+        bundles: Vec<CatalogBundle>,
+        workflows: Vec<Workflow>,
+        etag: Option<String>,
+    },
+    NotModified,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RegistryPayload;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_complete_catalogs_including_empty_and_legacy_feeds() {
+        for input in [
+            json!({"prompts": []}),
+            json!({"prompts": [], "meta": {"promptCount": 0, "totalPromptCount": 0, "bundleCount": 0, "workflowCount": 0}}),
+            json!({"prompts": [{"id":"one","title":"One","content":"body"}], "meta":{"promptCount":1, "totalPromptCount":1}}),
+        ] {
+            let payload: RegistryPayload = serde_json::from_value(input).unwrap();
+            assert!(payload.into_snapshot(None).is_ok());
         }
-        let mut result: Vec<_> = counts.into_iter().collect();
-        result.sort_by(|a, b| b.1.cmp(&a.1)); // Sort by count descending
-        result
     }
 
-    /// Filter prompts by category
-    pub fn filter_by_category(&self, category: &str) -> Vec<&Prompt> {
-        self.prompts
-            .iter()
-            .filter(|p| p.matches_category(category))
-            .collect()
+    #[test]
+    fn rejects_snapshots_that_disagree_with_published_counts() {
+        for (field, declared) in [
+            ("promptCount", json!(1)), ("totalPromptCount", json!(2)), ("bundleCount", json!(1)),
+            ("workflowCount", json!(1)), ("promptCount", json!(-1)), ("promptCount", json!("0")),
+            ("promptCount", serde_json::Value::Null),
+        ] {
+            let input = json!({"prompts": [], "meta": {(field): declared}});
+            let payload: RegistryPayload = serde_json::from_value(input).unwrap();
+            assert!(payload.into_snapshot(Some("new".to_owned())).is_err(), "{field}");
+        }
+    }
+    #[test]
+    fn missing_or_malformed_prompt_lists_are_not_empty_snapshots() {
+        for input in [
+            json!({}), json!({"meta":{"promptCount":0}}),
+            json!({"prompts":null}), json!({"prompts":{}}), json!({"prompts":[{}]}),
+        ] {
+            assert!(serde_json::from_value::<RegistryPayload>(input).is_err());
+        }
     }
 
-    /// Filter prompts by tag
-    pub fn filter_by_tag(&self, tag: &str) -> Vec<&Prompt> {
-        self.prompts.iter().filter(|p| p.has_tag(tag)).collect()
-    }
-
-    /// Get featured prompts
-    pub fn featured(&self) -> Vec<&Prompt> {
-        self.prompts.iter().filter(|p| p.featured).collect()
-    }
-}
-
-/// Source of registry data
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RegistrySource {
-    Remote,
-    Cache,
-    Bundled,
-    Local,
-}
-
-/// Registry load result with source info
-#[derive(Debug)]
-pub struct RegistryLoadResult {
-    pub registry: Registry,
-    pub source: RegistrySource,
-    pub stale: bool,
 }

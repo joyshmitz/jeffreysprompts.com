@@ -38,10 +38,23 @@ const originalExit = process.exit;
 // Capture console output
 let consoleOutput: string[] = [];
 
+function parseJsonOutput(): Record<string, unknown> {
+  const output = consoleOutput.join("\n");
+  try {
+    return JSON.parse(output) as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(
+      `Expected JSON output but received: ${output || "<empty>"}; ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
 // Setup for each test
 function setupTest() {
   // Create unique test directory for each test
-  TEST_DIR = join(tmpdir(), "jfp-login-test-" + Date.now() + "-" + Math.random().toString(36).slice(2));
+  TEST_DIR = join(tmpdir(), `jfp-login-test-${crypto.randomUUID()}`);
   FAKE_HOME = join(TEST_DIR, "home");
   FAKE_CONFIG = join(FAKE_HOME, ".config");
 
@@ -107,8 +120,7 @@ describe("loginCommand - already logged in", () => {
 
     await loginCommand({ json: true });
 
-    const output = consoleOutput.join("\n");
-    const parsed = JSON.parse(output);
+    const parsed = parseJsonOutput();
 
     expect(parsed.error).toBe(true);
     expect(parsed.code).toBe("already_logged_in");
@@ -140,8 +152,7 @@ describe("loginCommand - already logged in", () => {
       // Expected: process.exit
     }
 
-    const output = consoleOutput.join("\n");
-    const parsed = JSON.parse(output);
+    const parsed = parseJsonOutput();
 
     expect(parsed.error).toBe(true);
     expect(parsed.code).toBe("network_error");
@@ -171,8 +182,7 @@ describe("Device Code Flow", () => {
       // Expected
     }
 
-    const output = consoleOutput.join("\n");
-    const parsed = JSON.parse(output);
+    const parsed = parseJsonOutput();
 
     expect(parsed.error).toBe(true);
     expect(parsed.code).toBe("network_error");
@@ -196,11 +206,35 @@ describe("Device Code Flow", () => {
       // Expected
     }
 
-    const output = consoleOutput.join("\n");
-    const parsed = JSON.parse(output);
+    const parsed = parseJsonOutput();
 
     expect(parsed.error).toBe(true);
     expect(parsed.code).toBe("device_code_failed");
+    expect(exitCode).toBe(1);
+  });
+
+  it("uses JFP_PREMIUM_URL for auth endpoints", async () => {
+    const mockFetch = mock(() =>
+      Promise.resolve(new Response("Internal Server Error", { status: 500 }))
+    );
+    globalThis.fetch = mockFetch;
+
+    let exitCode: number | undefined;
+    process.exit = ((code?: number) => {
+      exitCode = code;
+      throw new Error("EXIT_" + code);
+    }) as never;
+
+    try {
+      await loginCommand({ remote: true, json: true });
+    } catch {
+      // Expected
+    }
+
+    expect(mockFetch).toHaveBeenCalledWith(
+      "https://test-premium.example.com/api/cli/device-code",
+      expect.objectContaining({ method: "POST" })
+    );
     expect(exitCode).toBe(1);
   });
 
@@ -242,5 +276,56 @@ describe("Device Code Flow", () => {
     const output = consoleOutput.join("\n");
     expect(output).toContain("verification_url");
     expect(output).toContain("TEST-1234");
+  });
+
+  it("rejects invalid credentials returned by the device token endpoint", async () => {
+    let callCount = 0;
+    globalThis.fetch = mock(() => {
+      callCount++;
+      if (callCount === 1) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              device_code: "device-abc123",
+              user_code: "TEST1234",
+              verification_url: "https://test-premium.example.com/cli/verify",
+              expires_in: 900,
+              interval: 1,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            access_token: "token",
+            expires_at: new Date(Date.now() + 86400000).toISOString(),
+            email: "not-an-email",
+            tier: "enterprise",
+            user_id: "user-123",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    });
+
+    let exitCode: number | undefined;
+    process.exit = ((code?: number) => {
+      exitCode = code;
+      throw new Error("EXIT_" + code);
+    }) as never;
+
+    try {
+      await loginCommand({ remote: true, json: true, timeout: 30000 });
+    } catch {
+      // Expected
+    }
+
+    const parsed = JSON.parse(consoleOutput.at(-1) ?? "{}") as Record<string, unknown>;
+    expect(parsed.error).toBe(true);
+    expect(parsed.code).toBe("invalid_response");
+    expect(exitCode).toBe(1);
   });
 });

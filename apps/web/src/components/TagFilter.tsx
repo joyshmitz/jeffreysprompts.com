@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { Check, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -22,25 +22,35 @@ export function TagFilter({
   maxVisible = 15,
   className,
 }: TagFilterProps) {
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+
   const handleToggle = useCallback(
     (tag: string) => {
-      if (selected.includes(tag)) {
+      if (selectedSet.has(tag)) {
         onChange(selected.filter((t) => t !== tag));
       } else {
         onChange([...selected, tag]);
       }
     },
-    [selected, onChange]
+    [selected, selectedSet, onChange]
   );
 
   const handleClear = useCallback(() => {
     onChange([]);
   }, [onChange]);
 
-  // Sort tags by count if available, otherwise alphabetically
-  const sortedTags = counts
-    ? [...tags].sort((a, b) => (counts[b] ?? 0) - (counts[a] ?? 0) || a.localeCompare(b))
-    : [...tags].sort();
+  // Sort tags: selected first, then by count (if available), then alphabetically
+  const sortedTags = [...tags].sort((a, b) => {
+    const aSelected = selectedSet.has(a);
+    const bSelected = selectedSet.has(b);
+    if (aSelected && !bSelected) return -1;
+    if (!aSelected && bSelected) return 1;
+    
+    if (counts) {
+      return (counts[b] ?? 0) - (counts[a] ?? 0) || a.localeCompare(b);
+    }
+    return a.localeCompare(b);
+  });
 
   const visibleTags = sortedTags.slice(0, maxVisible);
   const hiddenCount = sortedTags.length - maxVisible;
@@ -71,7 +81,7 @@ export function TagFilter({
         className="flex flex-wrap gap-2"
       >
         {visibleTags.map((tag) => {
-          const isSelected = selected.includes(tag);
+          const isSelected = selectedSet.has(tag);
           return (
             <button
               key={tag}
@@ -79,7 +89,7 @@ export function TagFilter({
               aria-pressed={isSelected}
               onClick={() => handleToggle(tag)}
               className={cn(
-                "inline-flex items-center rounded-full px-3 py-1.5 text-sm font-medium",
+                "inline-flex items-center rounded-full px-3 py-1.5 text-sm font-medium whitespace-nowrap",
                 "min-h-[44px] sm:min-h-0 touch-manipulation",
                 "transition-colors",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900 dark:focus-visible:ring-white",

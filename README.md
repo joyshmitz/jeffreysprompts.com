@@ -25,16 +25,20 @@
 
 ## What is JeffreysPrompts.com?
 
-JeffreysPrompts.com is a platform for discovering, copying, and exporting curated prompts that supercharge your work with AI coding agents like Claude Code, Codex CLI, and Gemini CLI.
+JeffreysPrompts.com is a platform for discovering, copying, exporting, and operationalizing curated prompts for AI coding agents like Claude Code, Codex CLI, and Gemini CLI.
 
-It's two things in one:
+At the repo level, it's four closely related layers:
 
 | Component | Purpose |
 |-----------|---------|
-| **Web App** | Beautiful UI to browse, search, filter, and copy prompts |
-| **CLI Tool (`jfp`)** | Agent-optimized command-line interface with JSON output |
+| **Web App** | Browse, search, rate, share, and export prompts, bundles, and workflows |
+| **CLI Tool (`jfp`)** | Agent-optimized command-line interface with JSON output, premium sync, and MCP server mode |
+| **Shared Core Package** | Typed prompt registry, bundles, workflows, search, templates, and export helpers used by both app and CLI |
+| **Rust Workspace** | In-progress Rust port of `jfp` with SQLite-backed local storage and feature-parity tracking |
 
 Claude Code skills are managed separately in **Jeffrey's Skills.md** (`jsm`). JFP focuses on prompts and markdown export.
+
+The current codebase also includes roadmap, ratings, review, sharing, referral, history, status, admin, moderation, appeals, DMCA, and support-ticket surfaces around the core prompt experience.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -92,7 +96,9 @@ Builds what the agent would want to use, because it WILL be using it. JSON outpu
   - [Robot Mode](#robot-mode)
 - [Architecture](#architecture)
   - [TypeScript-Native Prompts](#typescript-native-prompts)
+  - [Monorepo Layers](#monorepo-layers)
   - [Project Structure](#project-structure)
+  - [API Surface](#api-surface)
 - [Development](#development)
   - [Prerequisites](#prerequisites)
   - [Setup](#setup)
@@ -111,9 +117,19 @@ Builds what the agent would want to use, because it WILL be using it. JSON outpu
 Visit **[jeffreysprompts.com](https://jeffreysprompts.com)** to:
 
 1. Browse all prompts with search and filtering
-2. Click any prompt to copy it to your clipboard
+2. Copy a prompt, or fill its required variables in the preparation editor
 3. Add prompts to your basket for bulk export
-4. Download as markdown
+4. Download Markdown files or Claude skills
+5. Use **Share Collection** in the basket to name and share an ordered selection of up to 50 prompts
+
+Collection links support optional passwords and expiration dates. Recipients can copy the
+complete selection, add it to their own basket, or download its Markdown and skills.
+Manage and revoke your links at `/settings/shared`. A shared collection keeps its original
+membership and order while using the current catalog's prompt text; later basket changes
+do not alter an existing link.
+
+Quick copy uses saved template values and authored defaults. Missing or invalid inputs
+open the preparation editor, and drafts are rendered locally in the browser.
 
 ### CLI Tool
 
@@ -155,11 +171,16 @@ Claude Code skills are managed in **Jeffrey's Skills.md** (`jsm`). Use JFP for p
 | **SpotlightSearch** | `Cmd+K` command palette with fuzzy search |
 | **One-Click Copy** | Copy any prompt with animated feedback |
 | **Basket System** | Collect multiple prompts for bulk export |
+| **Bundles & Workflows** | Explore grouped prompt packs and multi-step prompt workflows |
+| **Ratings & Reviews** | Community scoring, summaries, and leaderboard views |
+| **Sharing & History** | Share prompts/bundles/workflows and track recently viewed content |
+| **Discovery Surfaces** | Featured, trending, and personalized "For You" views |
+| **Roadmap, Referrals, Status** | Public product roadmap, referral program, and status pages |
 | **Category Filters** | Filter by ideation, documentation, automation, etc. |
 | **Tag Filters** | Multi-select tags for precise filtering |
 | **Dark Mode** | Automatic theme detection with manual toggle |
 | **Mobile Optimized** | Touch-friendly UI with bottom sheets |
-| **Markdown Export** | Download prompts as .md files |
+| **Markdown + SKILL Export** | Download prompts as `.md` or Claude Code `SKILL.md` bundles |
 
 ### CLI Features
 
@@ -169,6 +190,10 @@ Claude Code skills are managed in **Jeffrey's Skills.md** (`jsm`). Use JFP for p
 | **Fuzzy Search** | fzf-style interactive search |
 | **Quick Start** | No args shows intuitive help in ~100 tokens |
 | **TTY Detection** | Auto-switches to JSON when piped |
+| **MCP Server Mode** | `jfp serve` exposes the catalog in MCP prompt pickers, as readable resources, and through search and render tools |
+| **Registry Cache + Refresh** | Local cache status/refresh flow for public registry data |
+| **Collections, Notes, Sync (Pro)** | Premium account features for saving and organizing prompts |
+| **Graph + Impact Tools** | Inspect prompt relationships and export dependency graphs |
 | **Single Binary** | Bun-compiled, no runtime dependencies |
 | **Cross-Platform** | Linux, macOS, Windows builds |
 | **Cost Estimator (Pro)** | Estimate tokens and USD cost per prompt |
@@ -184,7 +209,8 @@ If you are not subscribed, Pro commands still exist but will return a clear upgr
 
 **Free (no subscription required):**
 - `jfp list`, `jfp search`, `jfp show`, `jfp copy`, `jfp export`, `jfp render`, `jfp suggest`
-- `jfp bundles`, `jfp bundle`, `jfp categories`, `jfp tags`
+- `jfp bundles`, `jfp bundle`, `jfp categories`, `jfp tags`, `jfp random`
+- `jfp impact`, `jfp graph export`, `jfp serve`, `jfp config`
 - `jfp status`, `jfp refresh`, `jfp open`, `jfp doctor`, `jfp about`, `jfp completion`, `jfp update-cli`
 - `jfp i` (interactive browser)
 
@@ -244,15 +270,41 @@ jfp list --json               # JSON output for agents
 
 jfp search <query>            # Fuzzy search
 jfp search "robot" --json     # JSON output
+jfp search "improve" --category ideation --tag brainstorming,improvement  # Bun CLI: filtered search
 
 jfp show <id>                 # Show full prompt
 jfp show idea-wizard --json   # JSON output
 jfp show idea-wizard --raw    # Just the prompt text
 
+jfp random                    # Pick a random prompt
+jfp random --category testing # Filtered random prompt
+
+jfp copy <id>                 # Copy to clipboard
+jfp export <id>               # Export as markdown
+jfp export <id> --format md   # Export as markdown (explicit)
+jfp export --bundle getting-started --stdout  # Bun CLI: print the curated bundle in order
+jfp export idea-wizard readme-reviser --bundle kickoff  # Bun CLI: write kickoff.md
+jfp render <id>               # Fill prompt variables/context
+jfp suggest "<task>"          # Task-based recommendations
+jfp suggest "release notes" --category documentation --tag release  # Bun CLI: filtered suggestions
+
+jfp status                    # Registry cache status
+jfp refresh                   # Refresh cached registry
+jfp config list               # Show CLI configuration
+jfp config get registry.url   # Read a config key
+
 jfp recommend                 # Personalized recommendations (Pro)
 jfp recommend idea-wizard     # Related prompts (Pro)
 jfp cost idea-wizard          # Estimate tokens + cost (Pro)
 jfp cost --alerts             # Show recent budget alerts (Pro)
+
+jfp login                     # Authenticate with JeffreysPrompts Pro
+jfp logout                    # Clear local credentials
+jfp whoami                    # Show current account
+jfp save <id>                 # Save a prompt to your library (Pro)
+jfp notes <id> --add "..."    # Add personal notes (Pro)
+jfp sync                      # Sync premium library locally (Pro)
+jfp collections               # Manage collections (Pro)
 
 jfp impact <id>               # Show downstream dependencies
 jfp graph export              # Export prompt dependency graph
@@ -262,12 +314,9 @@ jfp packs install <id>        # Install/subscribe to premium packs (Pro)
 jfp packs update <id>         # Update a premium pack (Pro)
 jfp packs changelog <id>      # View a pack changelog (Pro)
 
-jfp copy <id>                 # Copy to clipboard
-
-jfp export <id>               # Export as markdown
-jfp export <id> --format md   # Export as markdown (explicit)
-
 jfp i                         # Interactive browser (fzf-style)
+jfp serve                     # Start MCP server on stdio
+jfp serve --config            # Print Claude Desktop MCP config snippet
 
 jfp categories                # List categories
 jfp tags                      # List tags with counts
@@ -279,6 +328,125 @@ jfp completion --shell zsh    # Generate shell completion script
 jfp --version
 jfp --help
 ```
+
+### Premium library and offline scopes
+
+The Bun CLI reads the canonical Pro `/api/cli/prompts` and `/api/cli/saved`
+endpoints. `jfp sync` downloads every page, includes saved public-catalog prompts,
+and preserves template variables alongside each prompt's `mine`, `saved`, and
+`pack` memberships. Invalid or incomplete downloads leave the previous snapshot
+intact.
+
+`jfp list --mine`, `jfp list --saved`, and the corresponding search flags use
+those memberships online and offline. `jfp search --all` includes installed
+packs; a prompt can belong to more than one scope. Offline scope fallback requires
+a complete snapshot for the current account and API endpoint, so switching
+accounts cannot present another account's cache as the current library.
+The cache stores a one-way account fingerprint, never the access token.
+
+Older content-only caches remain available through `jfp search --local`, which
+makes no network requests. Run `jfp sync` online once to enable verified personal
+scopes. `jfp save <id>` uses the Pro bookmark API and updates saved membership
+without discarding ownership, and saves serialize with syncs to avoid publishing
+an older library over a newly saved prompt.
+
+### Local Markdown prompts
+
+With the Bun CLI, save a Markdown file in `~/.config/jfp/local/` to use it with
+`jfp search`, `jfp show`, `jfp render`, and `jfp serve`. The directory follows
+`XDG_CONFIG_HOME` and can also be set with `localPrompts.dir`. The filename
+supplies the default ID and title. For example, `release-review.md` can contain:
+
+```markdown
+---
+title: Release review
+tags: [release, review]
+variables:
+  - name: PROJECT
+    label: Project
+    type: text
+    required: true
+---
+Review the release checklist for {{PROJECT}} and identify any missing steps.
+```
+
+Run `jfp render release-review --PROJECT=Atlas` to fill the template.
+Frontmatter is optional. The body must contain at least 20 characters. A local
+prompt with the same ID as a catalog prompt takes precedence on your machine.
+
+### Use a workflow from the web builder
+
+In the workflow builder, choose **Download editable JSON** and place the
+`*.workflow.json` file in the Bun CLI's local prompt directory. Run
+`jfp workflows` to find its ID, `jfp workflow <id>` to read the steps, or
+`jfp export --workflow <id> --stdout` to render the chain as Markdown.
+Steps reference prompt IDs and can use local Markdown or JSON prompts.
+A local workflow with a matching ID takes precedence until you remove its file.
+To edit a CLI workflow in the browser, run `jfp export --workflow <id> --format json`
+and choose **Import workflow JSON** in the workflow builder. The file contains the step
+references and notes, so private prompt bodies stay on their existing device.
+
+Choose **Share Workflow** to create a link for a reusable workflow of up to 200 steps,
+with optional password protection and expiration. The saved definition preserves its title,
+ordered and repeated steps, handoff notes, and usage guidance. Later edits do not change
+the link; prompt text follows the current catalog. Filled variables, uploaded file contents,
+and additional context are excluded from the shared definition.
+
+Recipients can prepare each step, copy or download the complete Markdown or SKILL.md,
+and choose **Customize workflow** to edit a separate draft. Editable JSON retains the
+reusable definition for import into the builder or CLI. Manage and revoke links at
+`/settings/shared`.
+
+The Bun CLI's `search` and `suggest` commands combine `--category` with any requested
+`--tag` values before applying result limits. Tags can be comma-separated or repeated.
+Search keeps these filters for local prompts, current-account library scopes, and offline
+fallback; semantic suggestions rerank only matching candidates.
+
+### Prepare Prompts, Collections, and Bundles
+
+Choose **Prepare Prompts** in the basket to fill required inputs, select options,
+load text files, and add context before copying or downloading a complete collection.
+Bundle pages and shared prompt, bundle, and collection pages expose the same preparation
+controls. Repeated uses in a bundle can have different inputs. Preparation runs locally
+and works with the catalog already loaded in the browser; filled values are kept in
+the current preparation session.
+
+Prepared downloads include complete Markdown documents, individual Markdown or skill
+ZIPs for collections, and a combined SKILL.md for bundles. Bundle exports retain their
+author, version, instructions, and prompt order. Original template downloads remain
+available separately and preserve reusable placeholders.
+
+The Bun CLI also accepts `--inputs <file>` and `--fill` for individual prompts,
+multiple IDs, `--all`, and curated or named bundles:
+
+```bash
+jfp export idea-wizard readme-reviser --inputs inputs.json --output-dir ./prepared
+jfp export --bundle getting-started --inputs inputs.json --stdout
+jfp export idea-wizard --fill --stdout
+```
+
+For prompt selections and bundles, keys under `steps` are prompt IDs. Shared variables
+apply to every selected prompt; per-prompt variables override them, and context is
+appended literally:
+
+```json
+{
+  "variables": { "PROJECT_NAME": "My project" },
+  "steps": {
+    "idea-wizard": {
+      "context": "Focus on the first release and the deployment constraints."
+    },
+    "readme-reviser": {
+      "variables": { "PROJECT_NAME": "Public documentation" }
+    }
+  }
+}
+```
+
+File-type variable values in CLI input JSON are local file paths; path-type values remain
+literal strings. Workflow exports continue to use their authored step IDs. The complete
+selection is validated before output files are written. Omit both preparation flags to
+export the original reusable templates.
 
 ### Robot Mode
 
@@ -342,7 +510,7 @@ MORE: jfp help | Docs: jeffreysprompts.com
 Prompts are defined as TypeScript objects, not markdown files:
 
 ```typescript
-// apps/web/src/lib/prompts/registry.ts
+// packages/core/src/prompts/registry.ts
 
 export const prompts: Prompt[] = [
   {
@@ -380,6 +548,53 @@ export const prompts: Prompt[] = [
 | **No Parsing** | No gray-matter, no markdown AST, no regex |
 | **Single Source** | The data IS the code |
 
+### Monorepo Layers
+
+The repo is organized around a shared data/model layer with multiple consumers:
+
+| Layer | Location | Responsibility |
+|-------|----------|----------------|
+| **Core** | `packages/core` | Prompt registry, bundles, workflows, search, templates, export, cost helpers |
+| **TypeScript CLI** | `packages/cli` + `jfp.ts` | Human/agent CLI commands, auth flows, premium sync, MCP server mode |
+| **Next.js App** | `apps/web` | Public web UI, API routes, install script, public pages, internal ops surfaces |
+| **Rust CLI Port** | `crates/jfp` | Parallel implementation of `jfp` with SQLite storage and parity tracking |
+
+The web app prebuild step validates prompt data and generates `registry.json` / `registry.manifest.json` from `packages/core`, keeping the published registry aligned with the typed source data.
+
+In the Bun CLI, `jfp config set registry.verifyIntegrity true` enables SHA-256 verification of full registry downloads. Run `jfp refresh` to fetch a verified snapshot. For a mirror, configure `registry.remote` and `registry.manifestUrl` together. A failed check preserves the previous verified cache, with the bundled catalog available on a first run. Verification defaults to off for compatibility with feeds that publish no manifest.
+
+The Rust CLI ships an offline catalog. Its `jfp refresh` command installs public prompts and ordered bundle memberships together in SQLite, preserving saved prompts and local overrides. Run `jfp bundles` or `jfp bundle <id>` to see the installed groups.
+
+Native CLI settings live in `config.toml`, separate from the Bun CLI's `config.json`.
+Use `jfp config path` to locate the file. The native CLI honors `XDG_CONFIG_HOME`,
+then `JFP_HOME/.config`, then the user's `.config` directory. Configuration reads
+include defaults; writes validate types and update the file atomically under a
+lock so concurrent commands retain each other's changes.
+
+```bash
+jfp config set registry.url https://example.com/api/prompts
+jfp config set registry.timeoutMs 5000
+jfp config set registry.cacheTtl 3600
+jfp refresh
+jfp status
+```
+
+`registry.url` and `registry.remote` select the same endpoint. The refresh timeout
+covers the complete response, and `status` uses the configured cache lifetime in
+seconds. `JFP_REGISTRY_URL` and `JFP_CACHE_TTL` override these settings for the
+current process without being saved by unrelated configuration edits. Native
+`output.json` and `output.color` settings control ordinary command output;
+explicit document streams and MCP retain their own output contracts. A malformed
+configuration returns an error instead of silently selecting another registry;
+`jfp config path` and `jfp config reset` remain available for recovery.
+
+The native Rust binary also supports `jfp serve` over MCP stdio. It exposes the
+installed SQLite catalog through native prompt pickers, `prompt://<id>` resources,
+and the `search_prompts` and `render_prompt` tools. Run `jfp serve --config` for a
+client configuration snippet. `jfp refresh` and `jfp import-jsonl` updates become
+visible to an existing server on its next catalog request. MCP variables and
+context are supplied as text; file variables never read paths on the server.
+
 ### Project Structure
 
 ```
@@ -387,11 +602,17 @@ jeffreysprompts.com/
 ├── README.md
 ├── AGENTS.md                      # Rules for AI agents
 ├── PLAN_TO_MAKE_...md             # Detailed implementation blueprint
+├── Cargo.toml                     # Rust workspace for jfp port
 ├── package.json
 ├── bun.lock
 │
 ├── jfp.ts                         # CLI entrypoint
 ├── jfp.test.ts                    # CLI tests
+├── crates/
+│   └── jfp/                       # Rust CLI port
+├── packages/
+│   ├── core/                      # Shared prompt data, search, export, templates
+│   └── cli/                       # TypeScript CLI commands and helpers
 │
 ├── .claude/
 │   └── skills/                    # Internal authoring helpers (not shipped)
@@ -399,23 +620,81 @@ jeffreysprompts.com/
 │       │   └── SKILL.md
 │       └── skill-maker/
 │           └── SKILL.md
-│
 ├── apps/
 │   └── web/                       # Next.js 16 App
 │       ├── src/
 │       │   ├── app/               # App Router pages
 │       │   ├── components/        # React components
-│       │   └── lib/
-│       │       ├── prompts/       # Prompt types & registry
-│       │       ├── search/        # MiniSearch engine
-│       │       ├── export/        # Markdown export
-│       │       └── transcript/    # Making-of page processing
+│       │   ├── hooks/             # Client hooks for filters, ratings, history, etc.
+│       │   └── lib/               # Web-only stores and service modules
 │       └── package.json
 │
 └── scripts/
     ├── build-cli.sh               # Build jfp binaries
+    ├── build-data.ts              # Generate registry JSON assets
+    ├── validate-prompts.ts        # Validate prompts/bundles/workflows
     └── extract-transcript.ts      # Extract Claude Code session
 ```
+
+### API Surface
+
+The Next.js app exposes more than just prompt listing endpoints. Current route groups include:
+
+- `/api/prompts`, `/api/export`, `/api/featured`, `/api/skills/[id]`
+- `/api/ratings`, `/api/reviews`, `/api/share`, `/api/history`
+- `/api/roadmap`, `/api/referral/*`, `/api/status/*`, `/api/health/*`
+- `/api/admin/*`, `/api/appeals`, `/api/dmca`, `/api/support/tickets`
+
+Those APIs back public browsing features plus internal/admin workflows that live in the same monorepo.
+
+Ratings, written reviews, share links, and request quotas use shared Redis storage when both
+`UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` are configured. Ratings keep
+one vote per visitor and content item, and update votes and totals atomically
+across server instances. Summary and leaderboard reads batch their requests;
+prompt, bundle, and workflow summaries use the corresponding catalog.
+
+Written reviews retain their text, helpful votes, author responses, and report
+state across server instances. Edits apply only submitted fields; atomic ownership
+and existence checks preserve concurrent changes and prevent deleted reviews
+from being recreated by a stale edit. Review listing and summaries use shared
+indexes, and deleted or reported reviews stop appearing in public results.
+
+Operators can resolve reported written reviews at `/admin/moderation`. Configure
+`JFP_ADMIN_TOKEN` and enter that token on the page; it is kept in the current
+browser session. `JFP_ADMIN_ROLE` controls permissions: support can view the
+queue, moderators can restore reviews, and admins can restore or remove them.
+Restoration reinstates the review and its helpful votes in public results.
+Decisions are checked against the displayed review version, so an intervening
+edit or moderation action requires the operator to refresh before acting.
+
+Support tickets require both Redis settings in production. Accepted requests,
+customer conversations, and internal notes persist across server instances and
+deployments. If persistence is missing or unavailable, the API returns a private
+`503` response instead of claiming receipt. Process-local tickets remain available
+for unconfigured development environments.
+
+The support inbox at `/admin/tickets` uses the same administrator token and browser
+session. Support, admin, and super-admin roles can open complete conversations,
+reply to customers, add private notes, and change status. Each edit checks the
+displayed ticket version and applies its reply, note, and final status together;
+a concurrent change requires reloading while keeping the operator's draft.
+The queue supports filtering, search, and indexed pagination; broad searches ask
+for narrower filters instead of returning incomplete results. Customer replies
+and support replies appear in the ticket conversation.
+
+The contact form shows a ticket number and access token after acceptance; keep
+both to recover the conversation at `/settings/tickets` from another browser.
+A verified lookup restores the full thread and enables replies. Browser storage
+failures leave the receipt visible. Refreshes and cross-tab updates preserve newer
+conversations and newly saved ticket credentials. If a reply's delivery cannot be
+confirmed, the page keeps its draft and requires a fresh conversation read before
+another attempt.
+
+With neither Redis setting present, ratings, reviews, and shares use process-local storage
+for development. Once either setting is present, incomplete configuration or a
+backend outage returns a temporary-unavailable response instead of accepting a
+vote into a separate local store. Persistent deployments should configure both
+settings and retain the Redis database across app deployments.
 
 ---
 
@@ -448,6 +727,22 @@ bun run jfp.ts list
 bun build --compile ./jfp.ts --outfile jfp
 ```
 
+### Production anonymous identity
+
+Set `JFP_USER_ID_SECRET` to a stable, high-entropy private value in the server
+environment before deploying. `JFP_ANON_ID_SECRET` is also accepted as an alias;
+the primary variable takes precedence when both are set. Keep the same value
+across instances and deployments so anonymous ownership cookies and referral
+links remain valid. Never expose this value through a `NEXT_PUBLIC_` variable or
+commit it to the repository.
+
+Production operations that require these signatures return `503` when no private
+secret is configured. Public deployment metadata such as Vercel hostnames and
+project IDs cannot serve as signing keys. Cookies and referral tokens issued by
+older versions using those public fallbacks are intentionally rejected once a
+private secret is configured; those visitors will receive a new anonymous
+identity. Development uses an ephemeral random key if neither variable is set.
+
 ### Quality Gates
 
 ```bash
@@ -459,7 +754,7 @@ bun run lint          # ESLint
 bun run lint:all      # ESLint + Oxlint
 
 # CLI
-bun test jfp.test.ts
+bun run test:cli
 ```
 
 **Important:** Always use `bun run test`, never `bun test`. The latter bypasses vitest's DOM environment configuration.
@@ -539,6 +834,13 @@ Following brennerbot.org patterns:
 This project welcomes contributions, but please note:
 
 **The prompts themselves are curated by Jeffrey Emanuel.** If you have a prompt suggestion, open an issue to discuss it first.
+
+Use `/contribute` to author a prompt with typed placeholders. Each `{{VARIABLE}}` can have
+a label, description, required flag, default, and text, multiline, select, file, or path input.
+The form validates definitions and preserves them in downloaded JSON and GitHub submissions.
+Its preparation preview runs the same local compiler used by exports. The reusable draft
+is saved in your browser; preview values and context remain separate and are never included
+in the saved draft or submission.
 
 **Bug fixes, performance improvements, and documentation enhancements** are always welcome via pull request.
 

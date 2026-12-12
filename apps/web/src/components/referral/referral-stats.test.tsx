@@ -44,13 +44,14 @@ const mockStatsData = {
 
 describe("ReferralStats", () => {
   beforeEach(() => {
+    // @ts-expect-error: Mocking global fetch for tests
     globalThis.fetch = vi.fn().mockResolvedValue({
       json: () => Promise.resolve(mockStatsData),
     });
   });
 
   it("shows loading skeleton initially", () => {
-    globalThis.fetch = vi.fn(() => new Promise(() => {}));
+    globalThis.fetch = vi.fn(() => new Promise(() => {})) as unknown as typeof fetch;
     const { container } = render(<ReferralStats />);
     expect(container.querySelector(".animate-pulse")).toBeInTheDocument();
   });
@@ -93,6 +94,7 @@ describe("ReferralStats", () => {
   });
 
   it("shows error state on failure", async () => {
+    // @ts-expect-error: Mocking global fetch for tests
     globalThis.fetch = vi.fn().mockResolvedValue({
       json: () => Promise.resolve({ success: false }),
     });

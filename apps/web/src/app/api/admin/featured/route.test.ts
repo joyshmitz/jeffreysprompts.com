@@ -10,12 +10,12 @@ const TOKEN = "test-admin-token";
 function authedRequest(url: string, init?: RequestInit): NextRequest {
   const headers = new Headers(init?.headers);
   headers.set("authorization", `Bearer ${TOKEN}`);
-  return new NextRequest(url, { ...init, headers });
+  return new NextRequest(url, { ...init, headers, signal: (init as unknown as Record<string, unknown>)?.signal || undefined } as unknown as Record<string, unknown>);
 }
 
 function clearStore() {
   const g = globalThis as unknown as Record<string, unknown>;
-  delete g["__jfp_featured_store__"];
+  delete g["__jfp_featured_content_store__"];
 }
 
 describe("/api/admin/featured", () => {

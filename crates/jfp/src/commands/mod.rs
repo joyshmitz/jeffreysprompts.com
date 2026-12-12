@@ -1,6 +1,7 @@
 //! Command implementations
 
 pub mod about;
+pub mod auth;
 pub mod bundles;
 pub mod categories;
 pub mod completion;
@@ -8,15 +9,22 @@ pub mod config;
 pub mod copy;
 pub mod doctor;
 pub mod export;
+pub mod graph;
+pub mod impact;
 pub mod interactive;
 pub mod list;
+mod library;
+pub mod prompt_detail;
 pub mod open;
 pub mod random;
+pub mod recovery;
 pub mod refresh;
 pub mod render;
 pub mod search;
+pub mod serve;
 pub mod show;
 pub mod status;
 pub mod suggest;
 pub mod tags;
 pub mod update_cli;
+pub mod workflows;

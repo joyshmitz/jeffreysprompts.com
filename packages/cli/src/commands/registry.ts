@@ -6,7 +6,7 @@ import boxen from "boxen";
 import { join } from "path";
 import { loadConfig, getConfigDir } from "../lib/config";
 import { getAccessToken, isExpired, loadCredentials } from "../lib/credentials";
-import { refreshRegistry, type RegistryMeta } from "../lib/registry-loader";
+import { refreshRegistry, readRegistryCache } from "../lib/registry-loader";
 import { shouldOutputJson } from "../lib/utils";
 
 interface StatusOptions {
@@ -45,16 +45,6 @@ function isBudgetAlertRecord(value: unknown): value is BudgetAlertRecord {
   if (typeof record.model !== "string") return false;
   if (typeof record.createdAt !== "string") return false;
   return true;
-}
-
-function readMetaFile(metaPath: string): RegistryMeta | null {
-  if (!existsSync(metaPath)) return null;
-  try {
-    const raw = readFileSync(metaPath, "utf-8");
-    return JSON.parse(raw) as RegistryMeta;
-  } catch {
-    return null;
-  }
 }
 
 function formatAge(isoDate: string | undefined | null): string {
@@ -136,7 +126,7 @@ async function getAuthStatus(): Promise<AuthStatus> {
   }
 
   // Trigger refresh if needed (updates credentials file on success)
-  await getAccessToken();
+  const token = await getAccessToken();
   const creds = await loadCredentials();
   if (!creds) {
     return {
@@ -152,7 +142,7 @@ async function getAuthStatus(): Promise<AuthStatus> {
     : undefined;
 
   return {
-    authenticated: !expired,
+    authenticated: !expired && token === creds.access_token,
     source: "credentials_file",
     email: creds.email,
     tier: creds.tier,
@@ -167,7 +157,7 @@ async function getAuthStatus(): Promise<AuthStatus> {
  */
 export async function statusCommand(options: StatusOptions) {
   const config = loadConfig();
-  const meta = readMetaFile(config.registry.metaPath);
+  const { cachedMeta: meta, cachedPayload } = readRegistryCache(config.registry);
   const authStatus = await getAuthStatus();
   const budgetAlerts = readBudgetAlertSummary();
 
@@ -184,7 +174,7 @@ export async function statusCommand(options: StatusOptions) {
   }
 
   // Calculate freshness
-  const isFresh = meta?.fetchedAt
+  const isFresh = cachedPayload && meta?.fetchedAt
     ? Date.now() - new Date(meta.fetchedAt).getTime() < config.registry.cacheTtl * 1000
     : false;
 
@@ -266,7 +256,7 @@ export async function statusCommand(options: StatusOptions) {
 
   content += "\n" + chalk.green("Auth:") + "\n";
   if (!authStatus.authenticated) {
-    const reason = authStatus.expired ? "Session expired" : "Not logged in";
+    const reason = authStatus.expired ? "Session expired" : authStatus.source === "credentials_file" ? "Session unavailable" : "Not logged in";
     content += `  Status: ${chalk.yellow(reason)}\n`;
   } else {
     content += `  Status: ${chalk.green("Authenticated")}\n`;
@@ -320,6 +310,7 @@ export async function refreshCommand(options: RefreshOptions) {
         version: result.meta?.version ?? null,
         fetchedAt: result.meta?.fetchedAt ?? null,
         etag: result.meta?.etag ?? null,
+        notModified: result.notModified === true,
         elapsedMs: elapsed,
       }, null, 2));
     } else {
@@ -329,7 +320,9 @@ export async function refreshCommand(options: RefreshOptions) {
         console.log(`  Prompts: ${result.prompts.length}`);
         console.log(chalk.dim(`  Completed in ${elapsed}ms`));
       } else if (result.source === "cache") {
-        console.log(chalk.yellow("⚠") + " Cache is already up-to-date (304 Not Modified)");
+        console.log(result.notModified
+          ? chalk.green("✓") + " Cache is up-to-date (304 Not Modified)"
+          : chalk.yellow("⚠") + " Could not refresh the registry; using the cached copy");
         console.log(`  Version: ${result.meta?.version ?? "unknown"}`);
         console.log(`  Prompts: ${result.prompts.length}`);
       } else {

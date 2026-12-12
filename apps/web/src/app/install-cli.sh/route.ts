@@ -9,11 +9,11 @@
 
 import { NextResponse } from "next/server";
 
-export const dynamic = "force-static";
-export const revalidate = 3600; // Revalidate every hour
+export const dynamic = "force-dynamic";
 
-// Base URL for releases (update when release hosting is configured)
-const RELEASE_BASE_URL = "https://github.com/Dicklesworthstone/jeffreysprompts.com/releases/latest/download";
+// GitHub Releases is the canonical source for jfp binaries.
+const RELEASE_BASE_URL =
+  "https://github.com/Dicklesworthstone/jeffreysprompts.com/releases/latest/download";
 
 // Generate CLI installer script
 function generateCLIInstaller(): string {
@@ -23,7 +23,7 @@ function generateCLIInstaller(): string {
 #
 # Usage: curl -fsSL https://jeffreysprompts.com/install-cli.sh | bash
 
-set -e
+set -euo pipefail
 
 # Colors for output
 RED='\\033[0;31m'
@@ -35,7 +35,7 @@ NC='\\033[0m' # No Color
 info() { echo -e "\${BLUE}[INFO]\${NC} $1"; }
 success() { echo -e "\${GREEN}[OK]\${NC} $1"; }
 warn() { echo -e "\${YELLOW}[WARN]\${NC} $1"; }
-error() { echo -e "\${RED}[ERROR]\${NC} $1"; exit 1; }
+error() { echo -e "\${RED}[ERROR]\${NC} $1" >&2; exit 1; }
 
 # Detect platform
 detect_platform() {
@@ -112,15 +112,6 @@ command_exists() {
   command -v "$1" >/dev/null 2>&1
 }
 
-# Create a temp file (portable across macOS/Linux)
-make_temp_file() {
-  if command_exists mktemp; then
-    mktemp -t jfp.XXXXXX 2>/dev/null || mktemp "\${TMPDIR:-/tmp}/jfp.XXXXXX"
-  else
-    error "mktemp not found. Please install coreutils."
-  fi
-}
-
 # Download file
 download() {
   local url="$1"
@@ -133,6 +124,38 @@ download() {
   else
     error "Neither curl nor wget found. Please install one of them."
   fi
+}
+
+# Each published binary has its own SHA256 sidecar.
+verify_release() {
+  local expected actual digest
+  download "$1.sha256" "$staging/checksum" || error "Unable to download the release checksum."
+  expected="$(cat "$staging/checksum")"
+  [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || error "Invalid release checksum."
+
+  if command_exists sha256sum; then
+    digest="$(sha256sum < "$candidate")"
+  elif command_exists shasum; then
+    digest="$(shasum -a 256 < "$candidate")"
+  else
+    error "Install sha256sum or shasum to verify this release."
+  fi
+  actual="\${digest%% *}"
+  [[ "$actual" == "$(echo "$expected" | tr 'A-F' 'a-f')" ]] || error "Checksum verification failed."
+  success "Checksum verified"
+}
+
+# Fall back to a frozen source build when the binary cannot be downloaded.
+build_from_source() {
+  command_exists git || error "Prebuilt binary unavailable. Install git for the source build."
+  command_exists bun || error "Prebuilt binary unavailable. Install Bun: https://bun.sh/"
+  info "Building jfp from source..."
+  git clone --depth 1 https://github.com/Dicklesworthstone/jeffreysprompts.com.git "$staging/repo"
+  (
+    cd "$staging/repo"
+    bun install --frozen-lockfile
+    bun build --compile ./jfp.ts --outfile "$candidate"
+  )
 }
 
 # Main installation
@@ -164,49 +187,24 @@ main() {
     mkdir -p "$install_dir"
   fi
 
-  # Download binary
-  info "Downloading jfp..."
-  local temp_file
-  temp_file="$(make_temp_file)"
-  trap "rm -f '$temp_file'" EXIT
-
-  if ! download "$download_url" "$temp_file"; then
-    error "Failed to download jfp binary"
-  fi
-
-  # Download and verify checksum if available
-  local checksum_url="\${download_url}.sha256"
-  local checksum_file
-  checksum_file="$(make_temp_file)"
-
-  if download "$checksum_url" "$checksum_file" 2>/dev/null; then
-    info "Verifying SHA256 checksum..."
-    local expected_hash actual_hash
-    expected_hash="$(cat "$checksum_file" | awk '{print $1}')"
-
-    if command_exists sha256sum; then
-      actual_hash="$(sha256sum "$temp_file" | awk '{print $1}')"
-    elif command_exists shasum; then
-      actual_hash="$(shasum -a 256 "$temp_file" | awk '{print $1}')"
-    else
-      warn "No SHA256 tool found, skipping verification"
-      expected_hash=""
-    fi
-
-    if [ -n "$expected_hash" ] && [ "$expected_hash" != "$actual_hash" ]; then
-      error "Checksum verification failed!\\n  Expected: $expected_hash\\n  Actual:   $actual_hash"
-    elif [ -n "$expected_hash" ]; then
-      success "Checksum verified"
-    fi
-    rm -f "$checksum_file"
+  [ ! -d "$install_path" ] || error "Install path is a directory: $install_path"
+  # Stage on the destination filesystem so the final rename is atomic.
+  staging="$(mktemp -d "$(cd "$install_dir" && pwd -P)/.jfp-install.XXXXXXXX")"
+  trap 'rm -rf -- "$staging"' EXIT
+  trap 'exit 1' HUP INT TERM
+  candidate="$staging/$binary_name"
+  if download "$download_url" "$candidate"; then
+    verify_release "$download_url"
   else
-    warn "No checksum file available, skipping verification"
+    warn "Prebuilt binary unavailable at release URL."
+    candidate="$staging/source-$binary_name"
+    build_from_source
   fi
 
-  # Install binary
-  info "Installing to $install_path..."
-  mv "$temp_file" "$install_path"
-  chmod +x "$install_path"
+  [ -s "$candidate" ] || error "No executable was produced."
+  chmod 755 "$candidate"
+  "$candidate" --version < /dev/null || error "The new binary does not run on this system."
+  mv -f -- "$candidate" "$install_path"
 
   # Verify installation
   if [ -x "$install_path" ]; then

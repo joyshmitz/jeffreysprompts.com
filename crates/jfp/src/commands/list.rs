@@ -1,123 +1,127 @@
-//! List command implementation
-//!
-//! From EXISTING_JFP_STRUCTURE.md section 10 (list):
-//! - Options: --category, --tag, --mine, --saved, --json
-//! - JSON output: { prompts, count, offline?, offlineAge? }
+//! List the installed catalog or an explicit online account library scope.
 
 use std::process::ExitCode;
 
 use serde::Serialize;
 
-use crate::registry::bundled_prompts;
+use super::auth::finish;
 use crate::storage::Database;
 use crate::types::PromptSummary;
 
-/// JSON output for list command
 #[derive(Serialize)]
-struct ListOutput {
-    prompts: Vec<PromptSummary>,
-    count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source: Option<String>,
+pub(super) struct Entry {
+    #[serde(flatten)]
+    pub summary: PromptSummary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<super::library::Source>,
+}
+
+fn public_entries(
+    category: Option<&str>,
+    tag: Option<&str>,
+    featured: bool,
+) -> anyhow::Result<Vec<Entry>> {
+    let db = Database::open_catalog()?;
+    let prompts = db.list_prompts_filtered(category, tag, featured)?;
+    Ok(prompts
+        .iter()
+        .map(|p| Entry {
+            summary: p.into(),
+            sources: vec![],
+        })
+        .collect())
 }
 
 pub fn run(
     category: Option<String>,
     tag: Option<String>,
     featured: bool,
+    mine: bool,
+    saved: bool,
+    limit: Option<u32>,
     use_json: bool,
 ) -> ExitCode {
-    // Try to open database
-    let db = match Database::open() {
-        Ok(db) => db,
-        Err(e) => {
-            if use_json {
-                eprintln!(r#"{{"error": "database_error", "message": "{}"}}"#, e);
-            } else {
-                eprintln!("Error opening database: {}", e);
-            }
-            return ExitCode::FAILURE;
+    let tags: Vec<_> = tag
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut prompts = if mine || saved {
+        match super::library::entries(mine, saved) {
+            Ok(rows) => rows,
+            Err(error) => return finish(Err(error), use_json),
         }
-    };
-
-    // Check if database has prompts, if not, seed with bundled
-    let count = db.prompt_count().unwrap_or(0);
-    if count == 0 {
-        let prompts = bundled_prompts();
-        for prompt in &prompts {
-            if let Err(e) = db.upsert_prompt(prompt) {
-                eprintln!("Warning: Failed to seed prompt {}: {}", prompt.id, e);
-            }
-        }
-    }
-
-    // List prompts with filters
-    let prompts = match db.list_prompts_filtered(
-        category.as_deref(),
-        tag.as_deref(),
-        featured,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            if use_json {
-                eprintln!(r#"{{"error": "database_error", "message": "{}"}}"#, e);
-            } else {
-                eprintln!("Error listing prompts: {}", e);
-            }
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let count = prompts.len();
-
-    if use_json {
-        let output = ListOutput {
-            prompts: prompts.iter().map(PromptSummary::from).collect(),
-            count,
-            source: Some("local".to_string()),
+    } else {
+        // Keep the ordinary single-tag query on SQLite's membership index.
+        let single_tag = match tags.as_slice() {
+            [tag] => Some(*tag),
+            _ => None,
         };
-        match serde_json::to_string_pretty(&output) {
-            Ok(json) => println!("{}", json),
-            Err(e) => {
-                eprintln!(r#"{{"error": "serialization_error", "message": "{}"}}"#, e);
+        match public_entries(category.as_deref(), single_tag, featured) {
+            Ok(rows) => rows,
+            Err(error) => {
+                if use_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"error":"database_error","message":error.to_string()})
+                    );
+                } else {
+                    eprintln!("Error reading the prompt catalog: {error}");
+                }
                 return ExitCode::FAILURE;
             }
         }
+    };
+    prompts.retain(|entry| {
+        let p = &entry.summary;
+        category
+            .as_ref()
+            .is_none_or(|c| p.category.as_ref() == Some(c))
+            && (!featured || p.featured)
+            && (tags.is_empty() || p.tags.iter().any(|t| tags.contains(&t.as_str())))
+    });
+    if let Some(limit) = limit {
+        prompts.truncate(limit as usize);
+    }
+    let count = prompts.len();
+    if use_json {
+        let source = if mine || saved { "premium" } else { "local" };
+        println!(
+            "{:#}",
+            serde_json::json!({"prompts":prompts, "count":count, "source":source})
+        );
+    } else if count == 0 {
+        println!("No prompts found.");
+        if category.is_some() || tag.is_some() || featured {
+            println!("Try different filters or run without filters.");
+        }
     } else {
-        if prompts.is_empty() {
-            println!("No prompts found.");
-            if category.is_some() || tag.is_some() || featured {
-                println!("Try different filters or run without filters.");
+        println!("Prompts ({count}):\n");
+        for entry in prompts {
+            let p = entry.summary;
+            print!("  {} - {}", p.id, p.title);
+            if p.featured {
+                print!(" [featured]");
             }
-        } else {
-            println!("Prompts ({}):\n", count);
-            for prompt in &prompts {
-                // Print prompt summary
-                print!("  {} - {}", prompt.id, prompt.title);
-                if prompt.featured {
-                    print!(" [featured]");
-                }
-                println!();
-
-                if let Some(desc) = &prompt.description {
-                    let truncated = if desc.len() > 60 {
-                        format!("{}...", &desc[..57])
-                    } else {
-                        desc.clone()
-                    };
-                    println!("    {}", truncated);
-                }
-
-                if let Some(cat) = &prompt.category {
-                    print!("    Category: {}", cat);
-                }
-                if !prompt.tags.is_empty() {
-                    print!("  Tags: {}", prompt.tags.join(", "));
-                }
-                println!("\n");
+            println!();
+            if let Some(desc) = &p.description {
+                let truncated = if desc.chars().nth(60).is_some() {
+                    format!("{}...", desc.chars().take(57).collect::<String>())
+                } else {
+                    desc.clone()
+                };
+                println!("    {truncated}");
             }
+            if let Some(cat) = &p.category {
+                print!("    Category: {cat}");
+            }
+            if !p.tags.is_empty() {
+                print!("  Tags: {}", p.tags.join(", "));
+            }
+            println!("\n");
         }
     }
-
     ExitCode::SUCCESS
 }

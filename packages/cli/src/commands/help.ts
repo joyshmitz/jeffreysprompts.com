@@ -1,5 +1,5 @@
 import chalk from "chalk";
-import { shouldOutputJson } from "../lib/utils";
+import { shouldOutputJson, writeJsonStdout, writeStdout } from "../lib/utils";
 import { version } from "../../package.json";
 
 interface HelpOptions {
@@ -11,7 +11,7 @@ interface HelpOptions {
  */
 export async function helpCommand(options: HelpOptions) {
   if (shouldOutputJson(options)) {
-    console.log(JSON.stringify(getHelpData(), null, 2));
+    await writeJsonStdout(getHelpData(), true);
     return;
   }
 
@@ -25,7 +25,7 @@ export async function helpCommand(options: HelpOptions) {
   if (usePager) {
     await outputWithPager(helpText);
   } else {
-    console.log(helpText);
+    await writeStdout(helpText + "\n");
   }
 }
 
@@ -42,9 +42,9 @@ function getHelpData() {
       "Pro unlocks personal prompts and private vault features (list/search --mine/--saved/--all, save, sync, notes, collections). The CLI is free to build and use with public prompts: https://pro.jeffreysprompts.com/pricing",
     commands: {
       listing_searching: [
-        { name: "list", description: "List all prompts (Pro: --mine/--saved)", options: ["--category", "--tag", "--mine", "--saved", "--json"] },
-        { name: "search <query>", description: "Search prompts (Pro: --mine/--saved/--all)", options: ["--limit", "--mine", "--saved", "--all", "--local", "--json"] },
-        { name: "suggest <task>", description: "Suggest prompts for a task", options: ["--limit", "--semantic", "--json"] },
+        { name: "list", description: "List all prompts (Pro: --mine/--saved)", options: ["--category", "--tag", "--mine", "--saved", "--offline", "--json"] },
+        { name: "search <query>", description: "Search prompts (Pro: --mine/--saved/--all)", options: ["--limit", "--category", "--tag", "--mine", "--saved", "--all", "--local", "--offline", "--json"] },
+        { name: "suggest <task>", description: "Suggest prompts for a task", options: ["--limit", "--category", "--tag", "--semantic", "--json"] },
       ],
       analysis: [
         { name: "impact <prompt-id>", description: "Show downstream dependencies for a prompt", options: ["--json"] },
@@ -61,12 +61,16 @@ function getHelpData() {
       ],
       copying_exporting: [
         { name: "copy <id>", description: "Copy prompt to clipboard", options: ["--fill", "--json"] },
-        { name: "render <id>", description: "Render prompt with variables", options: ["--fill", "--context", "--stdin", "--json"] },
-        { name: "export [...ids]", description: "Export as markdown", options: ["--format", "--all", "--stdout", "--json"] },
+        { name: "render <id>", description: "Render prompt with variables; --raw prints prepared text for piping", options: ["--fill", "--context", "--stdin", "--max-context", "--raw", "--json"] },
+        { name: "export [...ids]", description: "Export prompts, bundles, or workflows as markdown", options: ["--format", "--output-dir", "--all", "--bundle", "--workflow", "--inputs", "--fill", "--stdout", "--json"] },
       ],
       bundles: [
         { name: "bundles", description: "List available bundles", options: ["--json"] },
         { name: "bundle <id>", description: "Show bundle details", options: ["--json"] },
+      ],
+      workflows: [
+        { name: "workflows", description: "List available prompt workflows", options: ["--json"] },
+        { name: "workflow <id>", description: "Show ordered steps, prompt content, and handoff notes", options: ["--inputs", "--fill", "--json"] },
       ],
       registry: [
         { name: "status", description: "Show cache status", options: ["--json"] },
@@ -75,8 +79,9 @@ function getHelpData() {
       premium: [
         { name: "login", description: "Sign in to JeffreysPrompts Premium", options: ["--json"] },
         { name: "logout", description: "Sign out from JeffreysPrompts Premium", options: ["--revoke", "--json"] },
-        { name: "whoami", description: "Show current logged-in user", options: ["--json"] },
-        { name: "save <prompt-id>", description: "Save prompt to premium account", options: ["--json"] },
+        { name: "whoami", description: "Show current logged-in user", options: ["--verify", "--json"] },
+        { name: "save <prompt-id>", description: "Save or update a bookmark", options: ["--labels", "--clear-labels", "--rating", "--json"] },
+        { name: "unsave <prompt-id>", description: "Remove a bookmark", options: ["--json"] },
         { name: "sync", description: "Sync premium library for offline access", options: ["--force", "--status", "--json"] },
         { name: "notes <prompt-id>", description: "Manage personal notes on prompts", options: ["--add", "--delete", "--json"] },
         { name: "collections", description: "Manage prompt collections", options: ["--add", "--export", "--format", "--stdout", "--json"] },
@@ -87,6 +92,7 @@ function getHelpData() {
         { name: "dedupe scan", description: "Scan for duplicate prompts (Pro)", options: ["--min-score", "--limit", "--json"] },
       ],
       utilities: [
+        { name: "serve", description: "Serve prompt templates and ordered workflow resources over MCP", options: ["--config"] },
         { name: "open <id>", description: "Open prompt in browser", options: [] },
         { name: "doctor", description: "Check environment for issues", options: ["--json"] },
         { name: "about", description: "About this tool", options: ["--json"] },
@@ -98,8 +104,14 @@ function getHelpData() {
     examples: [
       { command: "jfp list --category ideation", description: "List all ideation prompts" },
       { command: "jfp search 'readme documentation'", description: "Search for documentation prompts" },
-      { command: "jfp show idea-wizard --raw", description: "Show raw prompt content" },
+      { command: "jfp search 'improve' --category ideation --tag brainstorming,improvement", description: "Match a category and any listed tag before limiting results" },
+      { command: "jfp show idea-wizard --raw > prompt.txt", description: "Write only prompt text; errors go to stderr" },
+      { command: "printf 'readme documentation\\n' | jfp", description: "Search a piped UTF-8 query (16 KiB maximum; 30-second deadline)" },
+      { command: "jfp render my-prompt --TARGET=app --raw > prepared.txt", description: "Pipe rendered text; explicit --json takes precedence over --raw" },
       { command: "jfp export idea-wizard --format md", description: "Export a prompt as markdown" },
+      { command: "jfp workflows --json", description: "Discover ordered prompt workflows" },
+      { command: "jfp workflow new-feature --json", description: "Read every step and prompt in a workflow" },
+      { command: "jfp export --workflow new-feature --stdout", description: "Print a complete workflow as markdown" },
       { command: "jfp completion --shell zsh", description: "Generate zsh completion script" },
       { command: "jfp render my-prompt --VAR=value", description: "Render prompt with variable substitution" },
       { command: "jfp list --json | jq -r '.prompts[].id'", description: "Get all prompt IDs with jq" },
@@ -142,6 +154,8 @@ JeffreysPrompts CLI v${version}
   sections.push(formatCommand("list", "List all prompts"));
   sections.push(formatCommand("search <query>", "Search prompts by query"));
   sections.push(formatCommand("suggest <task>", "Suggest prompts for a task"));
+  sections.push(chalk.dim("    Filters: --category <category> --tag <tag,tag> (category AND any listed tag)"));
+  sections.push(chalk.dim("    --offline reads the local catalog. Add a personal scope to use that account’s complete sync."));
   sections.push(chalk.dim("    Pro-only flags: list --mine/--saved, search --mine/--saved/--all"));
   sections.push("");
 
@@ -164,12 +178,19 @@ JeffreysPrompts CLI v${version}
   sections.push(formatCommand("copy <id>", "Copy prompt to clipboard"));
   sections.push(formatCommand("render <id>", "Render prompt with variables"));
   sections.push(formatCommand("export [...ids]", "Export as markdown"));
+  sections.push(chalk.dim("    Export a collection: --bundle <id> or --workflow <id>"));
+  sections.push(chalk.dim("    Prepare inputs: --inputs <json> or --fill. Prompt/bundle steps use prompt IDs."));
   sections.push("");
 
   // Bundles
   sections.push(chalk.yellow("  Bundles"));
   sections.push(formatCommand("bundles", "List available bundles"));
   sections.push(formatCommand("bundle <id>", "Show bundle details"));
+  sections.push("");
+
+  sections.push(chalk.yellow("  Workflows"));
+  sections.push(formatCommand("workflows", "List ordered prompt workflows"));
+  sections.push(formatCommand("workflow <id>", "Show full steps and handoff notes"));
   sections.push("");
 
   // Registry
@@ -189,7 +210,8 @@ JeffreysPrompts CLI v${version}
   sections.push(formatCommand("login", "Sign in to JeffreysPrompts Premium"));
   sections.push(formatCommand("logout", "Sign out from JeffreysPrompts Premium"));
   sections.push(formatCommand("whoami", "Show current logged-in user"));
-  sections.push(formatCommand("save <id>", "Save prompt to premium account"));
+  sections.push(formatCommand("save <id>", "Save or update a bookmark [--labels <list>|--clear-labels] [--rating <0–5|none>]"));
+  sections.push(formatCommand("unsave <id>", "Remove a bookmark"));
   sections.push(formatCommand("sync", "Sync premium library for offline access"));
   sections.push(formatCommand("notes <id>", "Manage personal notes on prompts"));
   sections.push(formatCommand("collections", "Manage prompt collections"));
@@ -203,6 +225,7 @@ JeffreysPrompts CLI v${version}
   // Utilities
   sections.push(chalk.yellow("  Utilities"));
   sections.push(formatCommand("open <id>", "Open prompt in browser"));
+  sections.push(formatCommand("serve [--config]", "Start the MCP server or print client configuration"));
   sections.push(formatCommand("doctor", "Check environment for issues"));
   sections.push(formatCommand("about", "About this tool"));
   sections.push(formatCommand("completion", "Generate shell completion script"));
@@ -215,8 +238,10 @@ JeffreysPrompts CLI v${version}
   sections.push(formatExample("jfp list --category ideation --json", "List ideation prompts as JSON"));
   sections.push(formatExample("jfp search 'readme' --limit 5", "Search with limit"));
   sections.push(formatExample("jfp export idea-wizard --format md", "Export a prompt as markdown"));
+  sections.push(formatExample("jfp export --workflow new-feature --stdout", "Export an ordered workflow with handoff notes"));
   sections.push(formatExample("jfp completion --shell zsh", "Generate zsh completion script"));
-  sections.push(formatExample("jfp render my-prompt --VAR=value", "Render with variables"));
+  sections.push(formatExample("jfp render my-prompt --VAR=value --raw > prepared.txt", "Write rendered prompt text"));
+  sections.push(formatExample("printf 'readme documentation\\n' | jfp", "Search a piped query"));
   sections.push(formatExample("jfp tags suggest idea-wizard --limit 6 --json", "Suggest tags/categories (Pro)"));
   sections.push(formatExample("jfp dedupe scan --min-score 0.9 --json", "Scan for duplicates (Pro)"));
   sections.push(formatExample("jfp copy idea-wizard --fill", "Copy with interactive variable fill"));
@@ -250,8 +275,11 @@ JeffreysPrompts CLI v${version}
   // Agent tips
   sections.push(chalk.bold.white("AGENT INTEGRATION\n"));
   sections.push(chalk.dim("  jfp is designed for AI agent use. Key features:"));
-  sections.push(chalk.dim("  • All commands support --json for structured output"));
+  sections.push(chalk.dim("  • Read bundle://getting-started in an MCP client for the complete curated prompt collection"));
+  sections.push(chalk.dim("  • Read workflow://new-feature in an MCP client for the ordered prompts and handoff notes"));
   sections.push(chalk.dim("  • Auto-JSON when stdout is not a TTY (piping)"));
+  sections.push(chalk.dim("  • show/render --raw writes only prompt text; errors go to stderr. Explicit --json takes precedence."));
+  sections.push(chalk.dim("  • Bare jfp searches piped UTF-8 input (16 KiB, 30-second deadline); empty stdin shows help."));
   sections.push(chalk.dim("  • Consistent error payloads: { error: \"type\" }"));
   sections.push(chalk.dim("  • Use 'jfp suggest <task>' to find relevant prompts"));
   sections.push("");

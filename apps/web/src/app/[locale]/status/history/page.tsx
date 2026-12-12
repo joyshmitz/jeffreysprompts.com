@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { getResolvedIncidents, getIncidentStats } from "@/lib/status";
+import { localizeHref } from "@/i18n/config";
+import { getResolvedIncidents, getIncidentStats, StatusStoreUnavailableError } from "@/lib/status";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 
@@ -9,7 +10,7 @@ export const metadata: Metadata = {
   description: "View the history of past incidents and outages on JeffreysPrompts.",
 };
 
-export const revalidate = 60;
+export const dynamic = "force-dynamic";
 
 const IMPACT_COLORS: Record<string, string> = {
   none: "bg-neutral-500",
@@ -48,11 +49,28 @@ function calculateDuration(start: string, end: string | null): string {
   return remainingHours > 0 ? `${days}d ${remainingHours}h` : `${days} days`;
 }
 
-export default async function StatusHistoryPage() {
-  const [incidents, stats] = await Promise.all([
-    Promise.resolve(getResolvedIncidents(50)),
-    Promise.resolve(getIncidentStats()),
-  ]);
+interface StatusHistoryPageProps {
+  params: Promise<{ locale: string }>;
+}
+
+export default async function StatusHistoryPage({ params }: StatusHistoryPageProps) {
+  const { locale } = await params;
+  const result = await Promise.all([getResolvedIncidents(50), getIncidentStats()]).catch(error => {
+    if (error instanceof StatusStoreUnavailableError) return null;
+    throw error;
+  });
+  if (!result) {
+    return (
+      <main className="mx-auto max-w-4xl px-4 py-12">
+        <h1 className="text-3xl font-bold">Incident History</h1>
+        <p role="status" className="mt-8 rounded-lg border p-6">
+          Incident history is temporarily unavailable. Please try again shortly.
+        </p>
+        <Link href={localizeHref(locale, "/status")} className="mt-6 inline-block underline">Back to current status</Link>
+      </main>
+    );
+  }
+  const [incidents, stats] = result;
 
   return (
     <main className="min-h-screen bg-neutral-50 dark:bg-neutral-950">
@@ -60,7 +78,7 @@ export default async function StatusHistoryPage() {
         <div className="mb-8">
           <div className="flex items-center gap-2 mb-4">
             <Link
-              href="/status"
+              href={localizeHref(locale, "/status")}
               className="text-sm text-neutral-500 hover:text-neutral-700 dark:hover:text-neutral-300"
             >
               Status
@@ -194,11 +212,11 @@ export default async function StatusHistoryPage() {
 
         <footer className="mt-12 pt-6 border-t border-neutral-200 dark:border-neutral-800 text-center">
           <p className="text-sm text-neutral-500">
-            <Link href="/status" className="hover:underline">
+            <Link href={localizeHref(locale, "/status")} className="hover:underline">
               Back to current status
             </Link>
             {" | "}
-            <Link href="/" className="hover:underline">
+            <Link href={localizeHref(locale, "/")} className="hover:underline">
               Return to JeffreysPrompts
             </Link>
           </p>

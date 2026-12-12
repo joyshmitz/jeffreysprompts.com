@@ -17,9 +17,12 @@ import { showCommand } from "./commands/show";
 import { exportCommand } from "./commands/export";
 import { renderCommand } from "./commands/render";
 import { copyCommand } from "./commands/copy";
+import { parseVariables } from "./lib/variables";
+import { readStdinQuery, shouldOutputJson, StdinQueryError, writeJsonStdout } from "./lib/utils";
 import { suggestCommand } from "./commands/suggest";
 import { interactiveCommand } from "./commands/interactive";
 import { bundlesCommand, bundleShowCommand } from "./commands/bundles";
+import { workflowsCommand, workflowShowCommand } from "./commands/workflows";
 import { statusCommand, refreshCommand } from "./commands/registry";
 import { completionCommand } from "./commands/completion";
 import {
@@ -39,8 +42,8 @@ import { graphExportCommand } from "./commands/graph";
 import { loginCommand } from "./commands/login";
 import { logoutCommand, whoamiCommand } from "./commands/auth";
 import { notesCommand } from "./commands/notes";
-import { saveCommand } from "./commands/save";
-import { syncCommand } from "./commands/sync";
+import { saveCommand, unsaveCommand } from "./commands/save";
+import { syncCommand, vaultSyncCompatCommand } from "./commands/sync";
 import { premiumPacksCommand } from "./commands/premium-packs";
 import { recommendCommand } from "./commands/recommend";
 import { costCommand } from "./commands/cost";
@@ -101,44 +104,65 @@ cli
   .option("--tag <tag>", "Filter by tag")
   .option("--mine", "List only your personal prompts")
   .option("--saved", "List only your saved prompts")
+  .option("--offline", "List the local catalog, or a synced account scope, without network access")
   .option("--json", "Output JSON")
   .action(listCommand);
 
 cli
   .command("search <query>", "Fuzzy search prompts")
   .option("--limit <n>", "Max results (default: 10)")
+  .option("--category <category>", "Filter by category")
+  .option("--tag <tags>", "Match any comma-separated tags (combined with --category)")
   .option("--mine", "Search only your personal prompts")
   .option("--saved", "Search only your saved prompts")
   .option("--all", "Search everything (public + personal)")
-  .option("--local", "Search only local registry")
+  .option("--local", "Search downloaded device history and local prompts without network access")
+  .option("--offline", "Search the local catalog, or the synced --mine, --saved, or --all scope, without network access")
   .option("--json", "Output JSON")
   .action(searchCommand);
 
 cli
   .command("show <id>", "Show a prompt")
   .option("--json", "Output JSON")
-  .option("--raw", "Output raw content")
+  .option("--raw", "Output only prompt content, including when piped (--json takes precedence)")
   .action(showCommand);
+
+const workflowInputExample = [
+  '  inputs.json: {"variables":{"TARGET":"my-app"},"steps":{"review":{"variables":{"FILE":"./context.txt"},"context":"Earlier findings."}}}',
+  "  Keys under steps are stable step IDs from: jfp workflow <id> --json",
+  "  Per-step variables override shared values; context is appended to that step.",
+  "  CLI file variables are paths relative to the current directory.",
+  "  MCP render_workflow accepts literal file contents.",
+].join("\n");
 
 cli
   .command("export [...ids]", "Export prompts to files")
-  .option("--format <format>", "Format: md (default: md)")
+  .option("--format <format>", "Format: md (default), or json for editable --workflow definitions")
   .option("--output-dir <dir>", "Directory to write exported files (default: current directory)")
   .option("--all", "Export all prompts")
+  .option("--bundle <name>", "Export a curated bundle by ID, or combine selected prompts into one named Markdown file")
+  .option("--workflow <id>", "Export a complete ordered workflow with its handoff notes")
+  .option("--inputs <path>", "Prepare prompts, bundles, or workflows using values from a JSON file")
+  .option("--fill", "Prompt for missing inputs before exporting")
   .option("--stdout", "Print to stdout")
   .option("--json", "Output JSON")
+  .example("  $ jfp export --workflow <id> --inputs inputs.json --stdout\n" + workflowInputExample
+    + '\n  $ jfp export --bundle <id> --inputs inputs.json --stdout'
+    + '\n  For prompts and bundles, keys under steps are prompt IDs.'
+    + '\n  Example: {"variables":{"TARGET":"my-app"},"steps":{"custom-review":{"context":"Review findings."}}}')
   .action(exportCommand);
 
-cli
+const renderCli = cli
   .command("render <id>", "Render prompt with variables")
   .option("--fill", "Prompt interactively for missing variables")
   .option("--context <path>", "Append file context")
   .option("--stdin", "Read context from stdin")
   .option("--max-context <bytes>", "Max context bytes (default: 200KB)")
+  .option("--raw", "Output only the rendered prompt, including when piped (--json takes precedence)")
   .option("--json", "Output JSON")
   .action(renderCommand);
 
-cli
+const copyCli = cli
   .command("copy <id>", "Copy prompt to clipboard")
   .option("--fill", "Prompt interactively for missing variables")
   .option("--json", "Output JSON")
@@ -148,6 +172,8 @@ cli
   .command("suggest <task>", "Suggest prompts for a task")
   .option("--json", "Output JSON")
   .option("--limit <n>", "Max suggestions (default: 3)")
+  .option("--category <category>", "Filter by category")
+  .option("--tag <tags>", "Match any comma-separated tags (combined with --category)")
   .option("--semantic", "Enable semantic reranking (downloads MiniLM on first use)")
   .action(suggestCommand);
 
@@ -217,6 +243,19 @@ cli
   .action(bundleShowCommand);
 
 cli
+  .command("workflows", "List available prompt workflows")
+  .option("--json", "Output JSON")
+  .action(workflowsCommand);
+
+cli
+  .command("workflow <id>", "Show an ordered workflow with full prompt content and handoff notes")
+  .option("--inputs <path>", "Compile using shared variables and per-step overrides from a JSON file")
+  .option("--fill", "Prompt interactively for missing workflow inputs")
+  .option("--json", "Output JSON")
+  .example("  $ jfp workflow <id> --inputs inputs.json\n" + workflowInputExample)
+  .action(workflowShowCommand);
+
+cli
   .command("status", "Show registry cache status and settings")
   .option("--json", "Output JSON")
   .action(statusCommand);
@@ -235,19 +274,28 @@ cli
 
 cli
   .command("logout", "Sign out from JeffreysPrompts Premium")
-  .option("--revoke", "Also revoke token on server")
+  .option("--revoke", "Also request revocation of this session's refresh tokens")
   .option("--json", "Output JSON")
   .action(logoutCommand);
 
 cli
   .command("whoami", "Show current logged-in user")
+  .option("--verify", "Verify the active token and fetch the account from the premium service")
   .option("--json", "Output JSON")
   .action(whoamiCommand);
 
 cli
-  .command("save <prompt-id>", "Save prompt to your premium account")
+  .command("save <prompt-id>", "Save a prompt or update its bookmark")
+  .option("--labels <list>", "Replace bookmark labels with a comma-separated list")
+  .option("--clear-labels", "Clear all bookmark labels")
+  .option("--rating <value>", "Set a personal rating from 0 to 5 in half-star steps, or none to clear")
   .option("--json", "Output JSON")
   .action(saveCommand);
+
+cli
+  .command("unsave <prompt-id>", "Remove a bookmark from your premium account")
+  .option("--json", "Output JSON")
+  .action(unsaveCommand);
 
 cli
   .command("sync", "Sync your premium library for offline access")
@@ -255,6 +303,15 @@ cli
   .option("--status", "Show sync status")
   .option("--json", "Output JSON")
   .action(syncCommand);
+
+cli
+  .command("vault [action]", "Obsolete vault namespace; use sync")
+  .option("--force", "Force full re-sync (ignore cache)")
+  .option("--status", "Show sync status")
+  .option("--json", "Output JSON")
+  .action((action: string | undefined, options: { force?: boolean; status?: boolean; json?: boolean }) =>
+    vaultSyncCompatCommand(action, options)
+  );
 
 cli
   .command("notes <prompt-id>", "Manage personal notes on prompts")
@@ -513,7 +570,43 @@ cli.on("command:*", (commands) => {
 cli.help();
 cli.version(version);
 
-// Default command (no args)
-cli.command("").action(() => {
-  cli.outputHelp();
+// CAC must know about --VAR=value before it validates the command. Keep other
+// unknown options as errors, and let the render/copy handlers read the original
+// strings so numeric-looking values and embedded newlines survive parsing.
+for (const command of [renderCli, copyCli]) {
+  for (const name of Object.keys(parseVariables(process.argv.slice(2)))) {
+    if (!command.hasOption(name) && !cli.globalCommand.hasOption(name)) {
+      // CAC treats an explicit empty assignment as a missing value. The value
+      // is optional to CAC because our raw parser preserves the explicit '='.
+      command.option(`--${name} [value]`, "Prompt variable value");
+    }
+  }
+}
+
+// Only a bare invocation treats stdin as a query. Explicit commands, flags,
+// --help, render --stdin and MCP keep their existing parsing/input ownership.
+cli.command("").action(async () => {
+  if (process.argv.length > 2) {
+    cli.outputHelp();
+    return;
+  }
+
+  let query: string | null;
+  try {
+    query = await readStdinQuery();
+  } catch (error) {
+    if (!(error instanceof StdinQueryError)) throw error;
+    if (shouldOutputJson({})) {
+      await writeJsonStdout({ error: true, code: error.code, message: error.message });
+    } else {
+      console.error(error.message);
+    }
+    process.exitCode = 2;
+    return;
+  }
+  if (query === null) {
+    cli.outputHelp();
+    return;
+  }
+  await searchCommand(query, {});
 });
